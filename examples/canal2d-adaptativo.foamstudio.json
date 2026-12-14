@@ -1,0 +1,76 @@
+{
+  "schema": 1,
+  "name": "Canal 2D adaptativo",
+  "geometry": {
+    "length": 1.0,
+    "height": 0.2,
+    "depth": 0.02,
+    "planar": true
+  },
+  "mesh": {
+    "nx": 100,
+    "ny": 50,
+    "nz": 1,
+    "method": "gmsh",
+    "gx": 1.0,
+    "gy": 1.0,
+    "gz": 1.0,
+    "refinement": 1,
+    "radial_cells": 16,
+    "radial_grading": 3.0,
+    "refine_band": 0.05,
+    "gmsh_algorithm": "delaunay",
+    "gmsh_size": 0.01,
+    "gmsh_wall_size": 0.006,
+    "gmsh_quads": false
+  },
+  "flow": {
+    "inlet_speed": 0.2,
+    "outlet_pressure": 0.0,
+    "viscosity": 0.001,
+    "iterations": 60,
+    "tolerance": 1e-06,
+    "regime": "transient",
+    "delta_t": 0.01,
+    "intensity": 0.05,
+    "turbulent_length": 0.01,
+    "cores": 1,
+    "use_gpu": false,
+    "adaptive": true,
+    "adapt_interval": 5,
+    "adapt_passes": 3,
+    "adapt_gradient": 12.0
+  },
+  "solids": [
+    {
+      "kind": "circle",
+      "name": "Círculo 1",
+      "x": 0.5,
+      "y": 0.1,
+      "z": 0.01,
+      "a": 0.025,
+      "b": 0.05,
+      "c": 0.005
+    },
+    {
+      "kind": "circle",
+      "name": "Círculo 2",
+      "x": 0.6561885112732342,
+      "y": 0.09076957476145739,
+      "z": 0.01,
+      "a": 0.0384886396885856,
+      "b": 0.0769772793771712,
+      "c": 0.005
+    }
+  ],
+  "boundaries": {
+    "faces": [
+      "inlet",
+      "outlet",
+      "wall",
+      "wall",
+      "wall",
+      "wall"
+    ]
+  }
+}

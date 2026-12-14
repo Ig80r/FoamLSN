@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "name": "Canal periódico 2D · Gmsh Delaunay",
+  "geometry": {
+    "length": 1.0,
+    "height": 0.2,
+    "depth": 0.02,
+    "planar": true
+  },
+  "mesh": {
+    "nx": 60,
+    "ny": 20,
+    "nz": 1,
+    "method": "gmsh",
+    "gmsh_algorithm": "delaunay",
+    "gmsh_size": 0.021,
+    "gmsh_wall_size": 0.004,
+    "refine_band": 0.03
+  },
+  "solids": [
+    {"kind": "circle", "name": "Cilindro", "x": 0.42, "y": 0.1, "z": 0.01, "a": 0.038}
+  ],
+  "boundaries": {
+    "faces": ["inlet", "outlet", "cyclic", "cyclic", "wall", "wall"]
+  }
+}

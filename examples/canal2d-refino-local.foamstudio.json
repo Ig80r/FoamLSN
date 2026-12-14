@@ -1,0 +1,37 @@
+{
+  "schema": 1,
+  "name": "Canal 2D com refino local",
+  "geometry": {
+    "length": 1.0,
+    "height": 0.3,
+    "depth": 0.02,
+    "planar": true
+  },
+  "mesh": {
+    "nx": 60,
+    "ny": 20,
+    "nz": 1,
+    "method": "local",
+    "refinement": 1,
+    "refine_band": 0.025
+  },
+  "solids": [
+    {
+      "kind": "circle",
+      "name": "Círculo",
+      "x": 0.26,
+      "y": 0.15,
+      "z": 0.01,
+      "a": 0.045
+    },
+    {
+      "kind": "ellipse",
+      "name": "Elipse",
+      "x": 0.63,
+      "y": 0.16,
+      "z": 0.01,
+      "a": 0.055,
+      "b": 0.03
+    }
+  ]
+}

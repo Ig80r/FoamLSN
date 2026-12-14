@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "foamstudio"
+version = "0.20.7"
+description = "Desktop workspace for OpenFOAM CFD cases"
+requires-python = ">=3.12"
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+gmsh = ["gmsh>=4.12,<5"]
+
+[project.scripts]
+foamstudio = "foamstudio.__main__:main"
+
+[tool.setuptools.package-data]
+foamstudio = ["bridge.sh"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

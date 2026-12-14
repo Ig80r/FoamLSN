@@ -1,0 +1,2203 @@
+"""Desktop shell for creating, meshing, and simulating projects."""
+
+import json
+import math
+import os
+import queue
+import shutil
+import subprocess
+import sys
+import threading
+import tkinter as tk
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from tkinter import filedialog, messagebox, simpledialog, ttk
+
+from .analysis_views import FieldViewer, ResidualPlot, SOLVER_GRAPHS
+from .assembly_ui import AssemblyEditor
+from .backend import Cancelled
+from .boundary_view import COLORS as BOUNDARY_COLORS, BoundaryView
+from .domain_edit import apply_profile, combine_domain, domain_profile, with_boundaries
+from .exports import EXPORT_FORMATS, export_result, restore_bundle, save_bundle
+from .field_data import processor_results
+from .fluid_tools import panel_for, select_fluid, select_rheology, suggest_mesh
+from .fluids import RHEOLOGY
+from .gmsh_import import is_msh22, load_project
+from .geometry import (
+    LINEAR_KINDS, PLANAR_KINDS, PRIMITIVES, ROLE_LABELS, VOLUME_KINDS, BoundaryRoles, Profile, Solid,
+)
+from .geometry_script import TEMPLATE, run_geometry_script
+from .mesh import latest_report, run_mesh
+from .mesh_inspection import obstacle_boundaries
+from .paths import PathDraft, flatten
+from .project import (ADAPTIVE_METHODS, BODY_FITTED_ADAPTIVE_METHODS, FLOW_MODELS, GMSH_ALGORITHMS, MESH_METHODS,
+                      RECONSTRUCTION_MODES, Box, Flow, Project, Resolution, mesh_methods, write_json)
+from .simulation import latest_simulation, run_simulation
+from .snappy import snappy_case_project
+from .solution_results import SolverHistory, load_solver_history
+from .viewport import Viewport
+from .volume_view import VolumeMesh, VolumeView
+from .planar import boolean
+from .surfaces import section
+
+
+class Studio:
+    def __init__(self, root, backend, workspace=None):
+        self.root = root
+        self.backend = backend
+        self.workspace = workspace or Path(__file__).resolve().parents[1] / "workspace"
+        self.workspace.mkdir(parents=True, exist_ok=True)
+        self.preferences = self.workspace / "preferences.json"
+        self.settings = {}
+        if self.preferences.exists():
+            try:
+                settings = json.loads(self.preferences.read_text(encoding="utf-8"))
+                if isinstance(settings, dict):
+                    self.settings = settings
+            except (OSError, ValueError):
+                pass
+        self.dark = self.settings.get("theme", "dark") == "dark"
+        self.path = None
+        self.case = None
+        self.worker = None
+        self.cancel = threading.Event()
+        self.events = queue.Queue()
+        self.status = tk.StringVar(value="Abra ou crie um projeto")
+        self.form = {}
+        self.field_rows = {}
+        self.solids = ()
+        self.parts = ()
+        self.volume_roles = ()
+        self.external = None
+        self.rheology, self.rheology_coeffs = "Newtonian", ()
+        self.profile = None
+        self.draw_mode = None
+        self.boundary_roles = BoundaryRoles()
+        self.solver_history = SolverHistory()
+        self.run_tolerance = None
+        self.run_courant = None
+        self.root.title("FoamStudio")
+        self.root.geometry("1320x860")
+        self.root.minsize(1000, 735)
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
+        self.style = ttk.Style(root)
+        self.style.theme_use("clam")
+        self._build()
+        self.set_theme()
+        self._refresh_recent()
+        self._set_project_controls()
+        self.root.after(70, self._poll)
+
+    def _build(self):
+        header = ttk.Frame(self.root, padding=(16, 7), style="Header.TFrame")
+        header.pack(fill="x")
+        self._build_menus(header)
+        self.project_title = tk.StringVar(value="Nenhum projeto aberto")
+        ttk.Label(header, textvariable=self.project_title, style="Status.TLabel", anchor="e").pack(side="right")
+
+        self.work_area = ttk.Panedwindow(self.root, orient="vertical", style="Console.TPanedwindow")
+        self.work_area.pack(fill="both", expand=True)
+        main = ttk.Frame(self.work_area)
+        self.work_area.add(main, weight=6)
+        rail = ttk.Frame(main, padding=(14, 19), style="Header.TFrame")
+        rail.pack(side="left", fill="y")
+        ttk.Label(rail, text="ETAPAS DO CASO", style="RailCaption.TLabel").pack(anchor="w", pady=(0, 14))
+        workspace = ttk.Frame(main, padding=(22, 12, 20, 8))
+        workspace.pack(fill="both", expand=True)
+        self.stage_title = tk.StringVar(value="Geometria")
+        ttk.Label(workspace, textvariable=self.stage_title, style="Page.TLabel").pack(anchor="w", pady=(0, 10))
+        self.style.layout("Workspace.TNotebook.Tab", [])
+        self.tabs = ttk.Notebook(workspace, style="Workspace.TNotebook")
+        self.tabs.pack(fill="both", expand=True)
+        self.geometry = self._stage("Geometria")
+        self.quality = self._stage("Malha")
+        self.physics = self._stage("Física")
+        self.simulation = self._stage("Solver")
+        self.results = self._stage("Resultados")
+        self.navigation = {}
+        for pane, icon in zip((self.geometry, self.quality, self.physics, self.simulation, self.results),
+                              ("◇", "▦", "⇄", "▷", "▥")):
+            label = self.tabs.tab(pane, "text")
+            button = ttk.Button(rail, text=f"{icon}   {label}", style="Rail.TButton", width=14,
+                                command=lambda target=pane: self.tabs.select(target))
+            button.pack(fill="x", pady=(0, 6))
+            self.navigation[str(pane)] = button
+        self.console_panel = ttk.Frame(self.work_area)
+        self.console_handle = tk.Canvas(self.console_panel, height=23, highlightthickness=0,
+                                        borderwidth=0, cursor="sb_v_double_arrow", takefocus=True)
+        self.console_handle.pack(fill="x")
+        self.console_handle.bind("<Configure>", self._paint_console_handle)
+        self.console_handle.bind("<ButtonPress-1>", self._begin_console_resize)
+        self.console_handle.bind("<B1-Motion>", self._resize_console)
+        self.console_handle.bind("<Up>", lambda _: self._place_console(self.work_area.sashpos(0) - 24))
+        self.console_handle.bind("<Down>", lambda _: self._place_console(self.work_area.sashpos(0) + 24))
+        self.console_height = 154
+        self.work_area.add(self.console_panel, weight=0)
+        self.root.after_idle(lambda: self._place_console(self.work_area.winfo_height() - self.console_height))
+        self.console = self._text(self.console_panel)
+        self._build_geometry()
+        self._build_mesh()
+        self._build_physics()
+        self._build_solver()
+        self._build_results()
+        self.tabs.bind("<<NotebookTabChanged>>", self._stage_changed)
+
+        footer = ttk.Frame(self.root, padding=(20, 6), style="Header.TFrame")
+        footer.pack(fill="x", side="bottom")
+        ttk.Label(footer, textvariable=self.status, style="Status.TLabel").pack(side="left")
+        self.progress = ttk.Progressbar(footer, mode="indeterminate", length=120)
+        self.progress.pack(side="right")
+        self._show_report(None)
+        self._show_solution(None)
+
+    def _build_menus(self, header):
+        self.menus = {}
+        for label in ("Arquivo", "Editar", "Scripts", "Exibir", "Ajuda"):
+            button = ttk.Menubutton(header, text=label, style="Menu.TMenubutton", takefocus=True)
+            menu = tk.Menu(button, tearoff=False)
+            button.configure(menu=menu)
+            button.pack(side="left", padx=(0, 4))
+            self.menus[label] = menu
+        files = self.menus["Arquivo"]
+        for label, command, key in (("Novo projeto…", self.new, "n"), ("Abrir…", self.open, "o"),
+                                    ("Salvar", self.save, "s")):
+            files.add_command(label=label, command=command, accelerator=f"Ctrl+{key.upper()}")
+            self.root.bind(f"<Control-{key}>", lambda _, action=command: self._file_shortcut(action))
+        files.add_command(label="Salvar projeto ZIP…", command=self.bundle_project)
+        files.add_command(label="Importar geometria ou malha Gmsh…", command=self.import_gmsh)
+        files.add_command(label="Exportar resultados…", command=self._result_export_dialog)
+        files.add_separator()
+        files.add_command(label="Sair", command=self.close)
+        edit = self.menus["Editar"]
+        edit.add_command(label="Editar sólido selecionado…", command=self.edit_solid)
+        edit.add_command(label="Remover sólido selecionado", command=self.remove_solid)
+        edit.add_command(label="Condições de contorno…", command=self.edit_faces)
+        scripts = self.menus["Scripts"]
+        scripts.add_command(label="Salvar modelo Python…", command=self.save_script_template)
+        scripts.add_command(label="Executar script de geometria…", command=self.apply_geometry_script)
+        view = self.menus["Exibir"]
+        view.add_command(label="Mostrar ou ocultar console", command=self.toggle_console)
+        view.add_command(label="Alternar tema claro/escuro", command=self.toggle_theme)
+        self.menus["Ajuda"].add_command(label="Guia dos modelos", command=self._model_guide)
+        self.menus["Ajuda"].add_command(label="Diagnóstico do OpenFOAM", command=self.diagnose)
+
+    def _file_shortcut(self, action):
+        if self.worker is None and (action != self.save or self.path is not None):
+            action()
+        return "break"
+
+    def _stage(self, title):
+        page = ttk.Frame(self.tabs)
+        self.tabs.add(page, text=title)
+        return page
+
+    def _settings(self, stage):
+        side = ttk.Frame(stage, padding=(0, 0, 16, 0))
+        side.pack(side="left", fill="y")
+        return side
+
+    def show_console(self):
+        if str(self.console_panel) not in self.work_area.panes():
+            self.work_area.add(self.console_panel, weight=0)
+            self.work_area.update_idletasks()
+            self._place_console(self.work_area.winfo_height() - self.console_height)
+
+    def toggle_console(self):
+        if str(self.console_panel) in self.work_area.panes():
+            self.console_height = self.work_area.winfo_height() - self.work_area.sashpos(0)
+            self.work_area.forget(self.console_panel)
+        else:
+            self.show_console()
+
+    def _paint_console_handle(self, _event=None):
+        bar = self.console_handle
+        bar.delete("all")
+        width = bar.winfo_width()
+        color = "#82BD91" if self.dark else "#3D8050"
+        bar.create_text(15, 12, text="Console · OpenFOAM", anchor="w", fill=color, font=("Segoe UI", 9))
+        for y in (9, 14):
+            bar.create_line(width / 2 - 15, y, width / 2 + 15, y, fill=color, width=2)
+
+    def _begin_console_resize(self, event):
+        self.console_handle.focus_set()
+        self.console_drag = self.work_area.sashpos(0) - event.y_root
+
+    def _resize_console(self, event):
+        self._place_console(event.y_root + self.console_drag)
+
+    def _place_console(self, position):
+        height = self.work_area.winfo_height()
+        if height >= 275 and len(self.work_area.panes()) == 2:
+            self.work_area.sashpos(0, max(190, min(height - 85, position)))
+
+    def _build_geometry(self):
+        side = self._settings(self.geometry)
+        ttk.Label(side, text="PROJETO", style="Section.TLabel").pack(anchor="w", pady=(0, 9))
+        self.recent = ttk.Combobox(side, state="readonly", width=29)
+        self.recent.pack(fill="x", pady=(0, 17))
+        self.recent.bind("<<ComboboxSelected>>", self._open_recent)
+        self._field(side, "name", "Nome")
+        self._field(side, "mode", "Dimensão", ("2D", "3D"))
+        ttk.Label(side, text="GEOMETRIA  ·  METROS", style="Section.TLabel").pack(anchor="w", pady=(16, 7))
+        for key, label in (("length", "Comprimento X"), ("height", "Altura Y"), ("depth", "Espessura Z")):
+            self._field(side, key, label)
+        ttk.Label(side, text="OBSTÁCULOS SÓLIDOS", style="Section.TLabel").pack(anchor="w", pady=(9, 5))
+        self.solid_list = tk.Listbox(side, height=4, exportselection=False, activestyle="none",
+                                     borderwidth=0, highlightthickness=0, selectmode="extended")
+        self.solid_list.pack(fill="x", pady=(0, 6))
+        self.solid_list.bind("<<ListboxSelect>>", self._select_solid)
+        self.solid_list.bind("<Double-Button-1>", lambda _: self.edit_solid())
+        primitives = ttk.Frame(side)
+        primitives.pack(fill="x")
+        self.primitive = tk.StringVar(value="Círculo")
+        self.primitive_picker = ttk.Combobox(primitives, width=15, textvariable=self.primitive, state="readonly")
+        self.primitive_picker.pack(side="left", fill="x", expand=True)
+        self.add_solid_button = ttk.Button(primitives, text="Adicionar", command=self.add_solid)
+        self.add_solid_button.pack(side="left", padx=(5, 0))
+        actions = ttk.Frame(side)
+        actions.pack(fill="x", pady=(5, 0))
+        self.edit_solid_button = ttk.Button(actions, text="Editar", command=self.edit_solid)
+        self.edit_solid_button.pack(side="left", fill="x", expand=True)
+        self.remove_solid_button = ttk.Button(actions, text="Remover", command=self.remove_solid)
+        self.remove_solid_button.pack(side="left", fill="x", expand=True, padx=(5, 0))
+        self.geometry_error = tk.StringVar()
+        ttk.Label(side, textvariable=self.geometry_error, wraplength=230).pack(anchor="w", pady=(7, 0))
+        graphics = ttk.Frame(self.geometry)
+        graphics.pack(fill="both", expand=True)
+        self.viewport = Viewport(graphics, show_grid=False, on_select=self._pick_solid,
+                                 on_transform=self._transform_solid, on_release=self._schedule_preview)
+        bar = ttk.Frame(graphics)
+        bar.pack(fill="x", pady=(0, 7))
+        ttk.Button(bar, text="Enquadrar", command=self.viewport.fit).pack(side="right")
+        ttk.Button(bar, text="Condições de contorno", command=lambda: self.tabs.select(self.physics)).pack(side="right", padx=6)
+        cad = ttk.Frame(graphics)
+        cad.pack(fill="x", pady=(0, 7))
+        self.cad_tools = []
+        self.assembly_button = ttk.Button(cad, text="Montar com formas", style="Accent.TButton", command=self.open_assembly)
+        self.assembly_button.pack(side="left", padx=(0, 6))
+        self.geometry_views = []
+        for axis in ("Iso", "XY", "XZ", "YZ"):
+            button = ttk.Button(cad, text=axis, width=4, command=lambda v=axis: self.viewport.orient(v))
+            button.pack(side="right")
+            self.geometry_views.append(button)
+        pen = ttk.Button(cad, text="Caneta · sólido", command=lambda: self.start_drawing("solid"))
+        pen.pack(side="left", padx=(0, 4))
+        self.cad_tools.append(pen)
+        self.cad_menus = []
+        for label, commands in (
+            ("Domínio", (("Editar nós e curvas", lambda: self.start_drawing("domain")),
+                         ("Desenhar novo contorno", lambda: self.start_drawing("domain_new")),
+                         ("Retornar ao retângulo", self.reset_profile))),
+            ("Operações", (("Unir ao domínio", lambda: self.start_domain_operand("union")),
+                           ("Subtrair do domínio", lambda: self.start_domain_operand("difference")),
+                           ("Intersectar com o domínio", lambda: self.start_domain_operand("intersection")),
+                           ("Unir dois sólidos selecionados", lambda: self.combine_solids("union")),
+                           ("Subtrair sólido B de A", lambda: self.combine_solids("difference")),
+                           ("Intersectar dois sólidos", lambda: self.combine_solids("intersection")))),
+        ):
+            tool = ttk.Menubutton(cad, text=label, style="Menu.TMenubutton")
+            menu = tk.Menu(tool, tearoff=False)
+            for text, action in commands:
+                menu.add_command(label=text, command=action)
+            tool.configure(menu=menu)
+            tool.pack(side="left", padx=(0, 4))
+            self.cad_menus.append(menu)
+            self.cad_tools.append(tool)
+        self.draw_controls = ttk.Frame(graphics)
+        tools = ttk.Frame(self.draw_controls)
+        tools.pack(fill="x", pady=(0, 4))
+        self.path_tool = tk.StringVar(value="pen")
+        for value, text in (("pen", "Caneta"), ("node", "Nós"), ("curve", "Bézier"), ("move", "Mover")):
+            button = ttk.Radiobutton(tools, text=text, value=value, variable=self.path_tool, command=self._set_path_tool)
+            button.pack(side="left", padx=(0, 6))
+        ttk.Button(tools, text="Reta", command=self._straighten_edge).pack(side="left", padx=(0, 4))
+        ttk.Button(tools, text="Excluir nó", command=lambda: self.viewport._draft_command("remove_node")).pack(side="left")
+        ttk.Button(self.draw_controls, text="Aplicar", style="Accent.TButton", command=self.finish_drawing).pack(side="left")
+        ttk.Button(self.draw_controls, text="Desfazer", command=self.undo_vertex).pack(side="left", padx=5)
+        ttk.Button(self.draw_controls, text="Cancelar", command=self.cancel_drawing).pack(side="left")
+        self.viewport.pack(fill="both", expand=True)
+        self.import_geometry_view = VolumeView(graphics)
+        self.solid_help = ttk.Label(graphics, wraplength=510)
+        self.solid_help.pack(anchor="w", pady=(6, 0))
+
+    def _build_mesh(self):
+        side = self._settings(self.quality)
+        ttk.Label(side, text="Configuração", style="Section.TLabel").pack(anchor="w", pady=(0, 7))
+        self._field(side, "method", "Método", tuple(mesh_methods(True).values()), choice_width=32)
+        self._field(side, "gmsh_algorithm", "Algoritmo", tuple(name for name, _ in GMSH_ALGORITHMS.values()),
+                    choice_width=30)
+        self._field(side, "gmsh_size", "Malha geral (m)")
+        self._field(side, "gmsh_wall_size", "Junto ao sólido (m)")
+        for key, label in (("nx", "Células X"), ("ny", "Células Y"), ("nz", "Células Z")):
+            self._field(side, key, label)
+        for key, label in (("gx", "Graduação X"), ("gy", "Graduação Y"), ("gz", "Graduação Z"),
+                           ("refinement", "Níveis de refino"), ("refine_band", "Faixa de refino (m)"), ("radial_cells", "Camadas radiais"),
+                           ("radial_grading", "Concentração")):
+            self._field(side, key, label)
+        self.mesh_help = ttk.Label(side, wraplength=270)
+        self.mesh_help.pack(anchor="w", pady=(4, 0))
+        gmsh_tools = ttk.Frame(side)
+        self.field_rows["gmsh_tools"] = gmsh_tools
+        self.gmsh_quads = tk.BooleanVar()
+        self.gmsh_quads.trace_add("write", self._schedule_preview)
+        self.gmsh_quad_check = ttk.Checkbutton(gmsh_tools, text="Recombinar em quadrângulos", variable=self.gmsh_quads)
+        self.gmsh_quad_check.pack(anchor="w", pady=(2, 5))
+        self.gmsh_picker = ttk.Button(gmsh_tools, text="Selecionar Gmsh", command=self.choose_gmsh)
+        self.gmsh_picker.pack(side="left")
+        self.mesh_periodic = ttk.Button(gmsh_tools, command=lambda: self.toggle_periodic(2))
+        self.mesh_periodic.pack(side="right")
+        self.generate_button = ttk.Button(side, text="Gerar e verificar malha", style="Accent.TButton",
+                                          command=self.generate)
+        self.generate_button.pack(fill="x", pady=(7, 5))
+        self.mesh_suggestion = ttk.Button(side, text="Sugerir resolução pelo escoamento…", command=lambda: suggest_mesh(self))
+        self.mesh_suggestion.pack(fill="x", pady=(0, 6))
+        actions = ttk.Frame(side)
+        actions.pack(fill="x")
+        self.mesh_cancel_button = ttk.Button(actions, text="Cancelar", command=self.cancel.set)
+        self.mesh_cancel_button.pack(side="left")
+        self.case_button = ttk.Button(actions, text="Abrir pasta da malha", command=self.open_case)
+        self.case_button.pack(side="right")
+        checks = ttk.Frame(side, padding=(0, 9, 0, 0))
+        checks.pack(fill="both", expand=True)
+        self.quality_title = tk.StringVar(value="Qualidade da malha")
+        ttk.Label(checks, textvariable=self.quality_title, style="Section.TLabel").pack(anchor="w", pady=(0, 5))
+        self.report = self._text(checks, width=31, height=4)
+        visual = ttk.Frame(self.quality)
+        visual.pack(fill="both", expand=True)
+        summary = ttk.Frame(visual)
+        summary.pack(fill="x", pady=(0, 9))
+        self.mesh_metrics = {}
+        for column, (key, label) in enumerate((("Células", "Células"), ("Faces", "Faces"),
+                                                ("Skewness máxima", "Skewness máx."))):
+            card = ttk.Frame(summary, style="Metric.TFrame", padding=(12, 7))
+            card.grid(row=0, column=column, sticky="ew", padx=(0, 7 if column < 2 else 0))
+            summary.columnconfigure(column, weight=1, uniform="mesh")
+            value = tk.StringVar(value="—")
+            ttk.Label(card, text=label, style="MetricCaption.TLabel").pack(anchor="w")
+            ttk.Label(card, textvariable=value, style="MetricValue.TLabel").pack(anchor="w")
+            self.mesh_metrics[key] = value
+        self.mesh_viewport = Viewport(visual)
+        toolbar = ttk.Frame(visual, style="Metric.TFrame", padding=(8, 5))
+        toolbar.pack(fill="x")
+        ttk.Label(toolbar, text="Vista da malha", style="MetricCaption.TLabel").pack(side="left", padx=3)
+        for label, action in (("Enquadrar", lambda: self._mesh_view().fit()),
+                              ("+", lambda: self._mesh_view().zoom_center(1)),
+                              ("-", lambda: self._mesh_view().zoom_center(-1))):
+            ttk.Button(toolbar, text=label, command=action).pack(side="right", padx=(3, 0))
+        self.mesh_viewport.pack(fill="both", expand=True)
+        self.mesh_volume = VolumeView(visual)
+        self.mesh_surface_path = None
+        self.mesh_volume_data = None
+        self.mesh_obstacles = ()
+        self.mesh_sections = ttk.Frame(visual, padding=(0, 3))
+        self.mesh_section_mode = tk.StringVar(value="Superfície")
+        options = ("Superfície", "Só obstáculos", "Corte X", "Corte Y", "Corte Z")
+        mode = ttk.Combobox(self.mesh_sections, values=options, textvariable=self.mesh_section_mode,
+                            state="readonly", width=15)
+        mode.pack(side="left", padx=(0, 4))
+        mode.bind("<<ComboboxSelected>>", self._select_mesh_section)
+        self.mesh_cut = ttk.Scale(self.mesh_sections, from_=.01, to=.99, length=116, command=self._mesh_cut_label)
+        self.mesh_cut.set(.5)
+        self.mesh_cut.pack(side="left")
+        self.mesh_cut.bind("<ButtonRelease-1>", lambda _: self._draw_mesh_section())
+        self.mesh_cut.bind("<KeyRelease>", lambda _: self._draw_mesh_section())
+        self.mesh_section_label = tk.StringVar()
+        ttk.Label(self.mesh_sections, textvariable=self.mesh_section_label, width=13).pack(side="left", padx=4)
+        self.mesh_obstacle_summary = tk.StringVar()
+        ttk.Button(self.mesh_sections, text="Inspecionar obstáculos…", command=self._show_obstacle_summary).pack(side="right")
+
+    def _mesh_view(self):
+        return self.mesh_volume if self.mesh_volume.winfo_manager() else self.mesh_viewport
+
+    def _mesh_cut_label(self, value):
+        data, mode = self.mesh_volume_data, self.mesh_section_mode.get()
+        if data and mode.startswith("Corte"):
+            axis = "XYZ".index(mode[-1])
+            p, q = data.low[axis], data.high[axis]
+            self.mesh_section_label.set(f"{mode[-1]} = {p + (q-p)*float(value):.5g} m")
+
+    def _select_mesh_section(self, _event=None):
+        mode = self.mesh_section_mode.get()
+        if mode.startswith("Corte"):
+            self.mesh_volume.orient({"X": "YZ", "Y": "XZ", "Z": "XY"}[mode[-1]])
+        self._draw_mesh_section()
+
+    def _draw_mesh_section(self):
+        data = self.mesh_volume_data
+        if not data:
+            return
+        mode = self.mesh_section_mode.get()
+        cut = mode.startswith("Corte")
+        self.mesh_cut.state(["!disabled"] if cut else ["disabled"])
+        self.mesh_section_label.set("")
+        self.mesh_volume.shaded = not cut
+        obstacle_patches = {patch for _, names in self.mesh_obstacles for patch in names}
+        if cut:
+            self._mesh_cut_label(self.mesh_cut.get())
+            self.mesh_volume.surface = data.slice("XYZ".index(mode[-1]), self.mesh_cut.get())
+            self.mesh_volume.colors = bytes.fromhex("83bd94") * data.count
+            count = len(set(self.mesh_volume.surface.labels))
+            self.mesh_volume.caption = f"{count:,} células no corte · vazios ficam abertos"
+        else:
+            names = obstacle_patches if mode == "Só obstáculos" else None
+            self.mesh_volume.surface = data.surface(patch_colors=True, only=names)
+            self.mesh_volume.colors = b"".join(bytes.fromhex("eda56b" if name in obstacle_patches else "83bd94")
+                                               for name in data.patches)
+            self.mesh_volume.caption = (f"{len(obstacle_patches)} patches de obstáculos encontrados"
+                                        if names is not None else f"{data.count:,} células · obstáculos em laranja")
+        self.mesh_volume.schedule()
+
+    def _show_obstacle_summary(self):
+        messagebox.showinfo("Obstáculos na malha", self.mesh_obstacle_summary.get(), parent=self.root)
+
+    def _build_physics(self):
+        setup = self._settings(self.physics)
+        ttk.Label(setup, text="ESCOAMENTO INCOMPRESSÍVEL", style="Section.TLabel").pack(anchor="w", pady=(1, 5))
+        self.fluid_button = ttk.Button(setup, text="Biblioteca de fluidos…", command=lambda: select_fluid(self))
+        self.fluid_button.pack(fill="x", pady=(1, 4))
+        for key, label in (
+            ("fluid", "Fluido"),
+            ("density", "Densidade ρ (kg/m³)"),
+            ("temperature", "Temperatura ref. (°C)"),
+            ("inlet_speed", "Entrada normal (m/s)"),
+            ("outlet_pressure", "Saída p (m²/s²)"),
+            ("viscosity", "Viscosidade ν (m²/s)"),
+            ("intensity", "Intensidade (fração)"),
+            ("turbulent_length", "Escala turbulenta (m)"),
+        ):
+            self._field(setup, key, label, label_width=20)
+        self.fluid_details = ttk.Label(setup, wraplength=310)
+        self.fluid_details.pack(anchor="w", pady=(4, 2))
+        self.mu_button = ttk.Button(setup, text="Definir viscosidade dinâmica μ…", command=self._set_dynamic_viscosity)
+        self.mu_button.pack(fill="x", pady=(0, 4))
+        self.rheology_button = ttk.Button(setup, command=lambda: select_rheology(self))
+        self.rheology_button.pack(fill="x", pady=(0, 4))
+        mapping = ttk.Frame(self.physics)
+        mapping.pack(fill="both", expand=True)
+        ttk.Label(mapping, text="CONDIÇÕES NAS FRONTEIRAS", style="Section.TLabel").pack(anchor="w", pady=(0, 8))
+        self.boundary_hint = tk.StringVar(value="Clique em uma linha ou face para atribuir a condição.")
+        ttk.Label(mapping, textvariable=self.boundary_hint, wraplength=525, justify="left").pack(anchor="w")
+        self.import_groups = ttk.Button(mapping, text="Configurar grupos Gmsh…", command=self._edit_import_groups)
+        self.boundary_partner = None
+        self.boundary_view = BoundaryView(mapping, self._pick_boundary)
+        self.boundary_menu = tk.Menu(self.boundary_view, tearoff=False)
+        self.boundary_view.pack(fill="both", expand=True, pady=6)
+        self.cad_boundary_view = VolumeView(mapping, picked=self._pick_cad_face)
+        self.cad_mesh = None
+        self.cad_mesh_key = None
+        self.cad_surface_path = None
+        self.cad_patch_roles = {}
+        self.boundary_view.bind("<Escape>", self._cancel_periodic_pick)
+        legend = ttk.Frame(mapping)
+        legend.pack(fill="x")
+        for role, text in ROLE_LABELS.items():
+            ttk.Label(legend, text=f"● {text}", foreground=BOUNDARY_COLORS[role]).pack(side="left", padx=(0, 9))
+        periodic = ttk.Frame(mapping)
+        periodic.pack(anchor="w", pady=(8, 0))
+        self.periodic_buttons = []
+        for axis in (0, 2):
+            button = ttk.Button(periodic, command=lambda target=axis: self.toggle_periodic(target))
+            button.pack(side="left", padx=(0, 6))
+            self.periodic_buttons.append(button)
+
+    def _build_solver(self):
+        model_bar = ttk.Frame(self.simulation, padding=(0, 0, 0, 8))
+        model_bar.pack(fill="x")
+        choices = ttk.Frame(model_bar)
+        choices.pack(fill="x")
+        time = ttk.Frame(choices)
+        time.pack(side="left", padx=(0, 14))
+        self._field(time, "time_mode", "Regime", ("Permanente", "Transiente"), label_width=8, choice_width=12)
+        model = ttk.Frame(choices)
+        model.pack(side="left")
+        self._field(model, "flow_model", "Modelo", tuple(FLOW_MODELS.values()), label_width=8, choice_width=16)
+        ttk.Button(choices, text="Guia dos modelos", command=self._model_guide).pack(side="left", padx=12)
+        self.model_help = ttk.Label(model_bar, wraplength=670, justify="left")
+        self.model_help.pack(anchor="w", pady=(2, 0))
+        adaptation = ttk.Frame(model_bar)
+        adaptation.pack(fill="x", pady=(6, 0))
+        self.adaptive = tk.BooleanVar()
+        self.adaptive.trace_add("write", self._schedule_preview)
+        self.adaptive_toggle = ttk.Checkbutton(adaptation, text="Adaptar malha durante o transiente",
+                                               variable=self.adaptive, command=self._show_solver_adaptation)
+        self.adaptive_toggle.pack(side="left")
+        self.adaptive_availability = ttk.Label(adaptation, wraplength=440, justify="left")
+        self.adaptive_availability.pack(side="left", padx=(12, 0))
+        sidebar = self._settings(self.simulation)
+        actions = ttk.Frame(sidebar)
+        actions.pack(side="bottom", fill="x")
+        scroll = ttk.Frame(sidebar)
+        scroll.pack(fill="both", expand=True)
+        self.solver_canvas = canvas = tk.Canvas(scroll, width=280, height=1, highlightthickness=0,
+                                                yscrollincrement=24)
+        scrollbar = ttk.Scrollbar(scroll, orient="vertical", command=canvas.yview)
+        scrollbar.pack(side="right", fill="y")
+        canvas.configure(yscrollcommand=scrollbar.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        setup = ttk.Frame(canvas)
+        panel = canvas.create_window(0, 0, window=setup, anchor="nw")
+        setup.bind("<Configure>", lambda _: canvas.configure(scrollregion=canvas.bbox(panel),
+                                                              width=max(280, setup.winfo_reqwidth())))
+        canvas.bind("<Configure>", lambda event: canvas.itemconfigure(panel, width=event.width))
+        self.solver_name = tk.StringVar(value="simpleFoam")
+        self.solver_title = ttk.Label(setup, textvariable=self.solver_name, style="Section.TLabel")
+        self.solver_title.pack(anchor="w", pady=(1, 5))
+        self._field(setup, "iterations", "Iterações / passos", label_width=18)
+        self._field(setup, "tolerance", "Tolerância SIMPLE", label_width=18)
+        self._field(setup, "delta_t", "Passo de tempo (s)", label_width=18)
+        self._field(setup, "max_courant", "Courant alvo (0 = fixo)", label_width=21)
+        self._field(setup, "outer_correctors", "Corretores externos", label_width=18)
+        self._field(setup, "pressure_correctors", "Corretores de pressão", label_width=18)
+        self._field(setup, "non_orthogonal", "Corr. não ortogonais", label_width=18)
+        self._field(setup, "cores", "Núcleos da CPU", label_width=18)
+        self._field(setup, "reconstruction", "Reconstrução", tuple(RECONSTRUCTION_MODES.values()),
+                    label_width=16, choice_width=21)
+        self._field(setup, "reconstruction_frames", "Quadros no FoamStudio", label_width=21)
+        self.reconstruction_help = ttk.Label(setup, wraplength=265, justify="left")
+        self.use_gpu = tk.BooleanVar()
+        self.use_gpu.trace_add("write", self._schedule_preview)
+        self.gpu_toggle = ttk.Checkbutton(setup, text="Usar GPU", variable=self.use_gpu)
+        self.gpu_toggle.pack(anchor="w", pady=(7, 0))
+        self.gpu_help = ttk.Label(setup, wraplength=226)
+        self.gpu_help.pack(anchor="w", pady=(0, 4))
+        self._field(setup, "adapt_interval", "A cada N passos", label_width=18)
+        self._field(setup, "adapt_passes", "Máx. de avaliações", label_width=18)
+        self._field(setup, "adapt_threshold", "Limiar ΔU/Uentrada", label_width=18)
+        self._field(setup, "adapt_gradient", "Refino (s⁻¹)", label_width=18)
+        self._field(setup, "adapt_coarsen_gradient", "Desrefino (s⁻¹)", label_width=18)
+        self._field(setup, "adapt_refine_percent", "Limite de refino (%)", label_width=18)
+        self.field_rows["adapt_help"] = ttk.Label(
+            setup, text="Desrefino vazio usa ⅓ do limiar de refino. Zero desativa o desrefino.",
+            wraplength=245, justify="left",
+        )
+        for key in ("adapt_interval", "adapt_passes", "adapt_threshold", "adapt_gradient",
+                    "adapt_coarsen_gradient", "adapt_refine_percent"):
+            self.field_rows[key].pack_forget()
+        self.simulate_button = ttk.Button(actions, text="Executar simulação", style="Accent.TButton", command=self.simulate)
+        self.simulate_button.pack(fill="x", pady=(12, 5))
+        self.cancel_button = ttk.Button(actions, text="Cancelar simulação", command=self.cancel.set)
+        self.cancel_button.pack(fill="x")
+        self.solver_state = tk.StringVar()
+        ttk.Label(actions, textvariable=self.solver_state, wraplength=245).pack(anchor="w", pady=(6, 0))
+
+        def wheel(event):
+            canvas.yview_scroll(-int(event.delta / 120), "units")
+            return "break"
+
+        canvas.bind("<MouseWheel>", wheel)
+        for row in setup.winfo_children():
+            row.bind("<MouseWheel>", wheel, add="+")
+            for widget in row.winfo_children():
+                widget.bind("<MouseWheel>", wheel, add="+")
+        plots = ttk.Frame(self.simulation)
+        plots.pack(fill="both", expand=True)
+        self.solver_graph = tk.StringVar(value="Resíduos iniciais")
+        graph = ttk.Combobox(plots, textvariable=self.solver_graph, values=tuple(SOLVER_GRAPHS),
+                             state="readonly", width=27)
+        graph.pack(anchor="w", pady=(0, 5))
+        graph.bind("<<ComboboxSelected>>", lambda _: self._update_solver_graph())
+        self.residual_plot = ResidualPlot(plots)
+        self.residual_plot.pack(fill="both", expand=True)
+
+    def _show_solver_adaptation(self):
+        if self.adaptive.get():
+            self.solver_canvas.yview_moveto(0)
+
+    def _update_solver_graph(self):
+        graph = self.solver_graph.get()
+        attribute = SOLVER_GRAPHS[graph][0]
+        reference = self.run_tolerance if attribute == "rows" else self.run_courant if attribute == "courant" else None
+        self.residual_plot.graph = graph
+        self.residual_plot.update_data(getattr(self.solver_history, attribute), reference)
+
+    _model_descriptions = {
+        "laminar": "Para escoamento em que o efeito da turbulência é desprezível.",
+        "sst": "Para camada limite, gradiente adverso de pressão e separação atrás de obstáculos.",
+        "ke": "Referência para escoamento turbulento desenvolvido e regiões de mistura longe da parede.",
+        "realizable": "Alternativa para jatos, recirculação e escoamentos com forte deformação.",
+        "rng": "Variante k-ε para comparar em regiões de deformação rápida e recirculação.",
+        "ko": "Para estudar camada limite com boa resolução junto à parede. Sensível a ω na entrada.",
+    }
+
+    def _model_guide(self):
+        dialog = tk.Toplevel(self.root, background=self.root.cget("background"))
+        dialog.title("Guia dos modelos de escoamento")
+        dialog.transient(self.root)
+        panel = ttk.Frame(dialog, padding=20)
+        panel.pack(fill="both", expand=True)
+        blocks = [
+            ("Permanente · simpleFoam", "Calcule um campo estacionário. Defina o limite de iterações e a tolerância."),
+            ("Transiente · pimpleFoam", "Acompanhe a evolução no tempo, por exemplo, a esteira atrás do obstáculo. "
+             "Defina Δt e o número de intervalos. O tempo final é intervalos × Δt. No URANS, Δt limita o passo "
+             "interno e define o intervalo de gravação. O PIMPLE reduz o passo conforme o Courant alvo."),
+            *((label, self._model_descriptions[key]) for key, label in FLOW_MODELS.items()),
+            ("Entradas turbulentas", "Na aba Física, indique a intensidade como fração (0,05 para 5%) e a escala "
+             "de comprimento em metros. Use valores representativos do seu caso. "
+             "A resolução junto às paredes deve ser compatível com o tratamento de parede."),
+            ("RANS e URANS", "Os cinco modelos turbulentos estão disponíveis em permanente (RANS) e transiente (URANS). "
+             "URANS acompanha a evolução do campo médio ao longo do tempo."),
+        ]
+        for title, body in blocks:
+            ttk.Label(panel, text=title, style="Section.TLabel").pack(anchor="w")
+            ttk.Label(panel, text=body, wraplength=600, justify="left").pack(anchor="w", pady=(0, 6))
+        ttk.Button(panel, text="Fechar", command=dialog.destroy).pack(anchor="e")
+
+    def _flow_regime(self):
+        model = self._option("flow_model", FLOW_MODELS, "laminar")
+        transient = self.form["time_mode"][0].get() == "Transiente"
+        if model == "laminar":
+            return "transient" if transient else "steady"
+        return model + "_transient" if transient else model
+
+    def _build_results(self):
+        panels = ttk.Panedwindow(self.results, orient="horizontal")
+        panels.pack(fill="both", expand=True)
+        self.field_viewer = FieldViewer(panels)
+        panels.add(self.field_viewer, weight=5)
+        summary = ttk.Frame(panels, padding=(10, 0, 0, 0))
+        ttk.Label(summary, text="RESUMO", style="Section.TLabel").pack(anchor="w", pady=(0, 7))
+        self.solution = self._text(summary, width=34)
+        self.solution_button = ttk.Button(summary, text="Abrir pasta da simulação",
+                                          command=lambda: self.open_case(solution=True))
+        self.solution_button.pack(side="bottom", anchor="e", pady=(6, 0))
+        self.paraview_button = ttk.Button(summary, text="Abrir no ParaView", command=self.open_paraview)
+        self.paraview_button.pack(side="bottom", anchor="e", pady=(6, 0))
+        self.export_button = ttk.Button(summary, text="Exportar resultados", style="Accent.TButton",
+                                        command=self._result_export_dialog)
+        self.export_button.pack(side="bottom", anchor="e", pady=(6, 0))
+        panels.add(summary, weight=1)
+
+    def _text(self, parent, width=50, height=8):
+        host = ttk.Frame(parent)
+        host.pack(fill="both", expand=True)
+        widget = tk.Text(host, height=height, width=width, wrap="word", borderwidth=0, highlightthickness=0, state="disabled",
+                         padx=12, pady=9, font=("Consolas", 10))
+        scrollbar = ttk.Scrollbar(host, orient="vertical", command=widget.yview)
+        widget.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+        widget.pack(side="left", fill="both", expand=True)
+        return widget
+
+    def _stage_changed(self, _event):
+        selected = self.tabs.select()
+        if selected in self.navigation:
+            self.stage_title.set(self.tabs.tab(selected, "text"))
+            for pane, button in self.navigation.items():
+                button.configure(style="Selected.Rail.TButton" if pane == selected else "Rail.TButton")
+        if self.tabs.select() == str(self.results):
+            self.field_viewer.load()
+
+    def _field(self, parent, key, label, choices=None, label_width=15, choice_width=14):
+        row = ttk.Frame(parent)
+        row.pack(fill="x", pady=3)
+        ttk.Label(row, text=label, width=label_width).pack(side="left")
+        var = tk.StringVar()
+        widget = (ttk.Combobox(row, textvariable=var, values=choices, state="readonly", width=choice_width)
+                  if choices else ttk.Entry(row, textvariable=var, width=17))
+        widget.pack(side="right", fill="x", expand=True)
+        self.form[key] = var, widget
+        self.field_rows[key] = row
+        var.trace_add("write", self._schedule_preview)
+
+    def _schedule_preview(self, *_):
+        if not getattr(self, "preview_pending", False):
+            self.preview_pending = True
+            self.root.after_idle(self._refresh_preview)
+
+    def _refresh_preview(self):
+        self.preview_pending = False
+        self._set_project_controls()
+        try:
+            project = self._input(mesh_only=True) if self.path else None
+            scene = snappy_case_project(project) if project else None
+            self.geometry_error.set("")
+        except ValueError as error:
+            self.geometry_error.set(str(error))
+            project = scene = None
+        self.viewport.project = scene
+        self.viewport.scene_shapes = None
+        self.viewport.scene_bounds = None
+        self.viewport.scene_wire = set()
+        if project and project.mesh.method == "gmsh3d":
+            parts = tuple(part for part in project.parts if part.shape.kind in VOLUME_KINDS)
+            if parts:
+                colors = {"fluid": "#82bd91", "obstacle": "#eda56b", "guide": "#8e9c95"}
+                self.viewport.scene_shapes = tuple((part.shape, colors[part.role]) for part in parts)
+                bounds = [part.shape.bounds(project.geometry) for part in parts]
+                self.viewport.scene_bounds = tuple(tuple(op(row[side][i] for row in bounds) for i in range(3))
+                                                    for side, op in enumerate((min, max)))
+                self.viewport.scene_wire = {i for i, part in enumerate(parts) if part.role != "obstacle"}
+        self.viewport.redraw()
+        self.mesh_viewport.project = scene
+        self.boundary_view.project = scene
+        self.boundary_view.redraw()
+        self._show_report(self._load_report(project) if project else None)
+        try:
+            simulation_project = self._input() if project else None
+        except ValueError:
+            simulation_project = None
+        self._show_solution(self._load_solution(simulation_project))
+
+    def toggle_periodic(self, index):
+        if self.path and self.worker is None:
+            role = "wall" if self.boundary_roles.faces[index] == "cyclic" else "cyclic"
+            self.boundary_roles = self.boundary_roles.update(index, role)
+            self._schedule_preview()
+
+    def edit_faces(self):
+        if self.path and self.worker is None:
+            self.tabs.select(self.physics)
+
+    def _edit_import_groups(self):
+        roles = self.external.get("roles", {})
+        labels = {label: role for role, label in ROLE_LABELS.items() if role != "cyclic"}
+        dialog, panel = panel_for(self.root, "Grupos físicos do Gmsh")
+        group = ttk.Combobox(panel, values=tuple(self.cad_patch_roles), state="readonly", width=35)
+        group.pack(fill="x")
+        choice = ttk.Combobox(panel, values=tuple(labels), state="readonly", width=35)
+        choice.pack(fill="x", pady=6)
+
+        def update(_=None):
+            name = group.get()
+            choice.set(ROLE_LABELS[roles.get(name, self.cad_patch_roles[name])])
+
+        def apply():
+            self._apply_boundary(("external", group.get()), labels[choice.get()])
+            dialog.destroy()
+
+        group.current(0)
+        group.bind("<<ComboboxSelected>>", update)
+        update()
+        ttk.Button(panel, text="Aplicar condição", command=apply, style="Accent.TButton").pack(anchor="e")
+
+    def _set_dynamic_viscosity(self):
+        value = simpledialog.askstring("Viscosidade dinâmica", "Viscosidade dinâmica μ (Pa·s)",
+                                       parent=self.root)
+        if value is None:
+            return
+        try:
+            rho = float(self.form["density"][0].get().replace(",", "."))
+            mu = float(value.replace(",", "."))
+            if not all(math.isfinite(x) and x > 0 for x in (rho, mu, mu / rho)):
+                raise ValueError
+        except (ValueError, ZeroDivisionError):
+            messagebox.showerror("Viscosidade dinâmica", "Informe densidade e viscosidade positivas e finitas.",
+                                 parent=self.root)
+            return
+        self.form["viscosity"][0].set(str(mu / rho))
+
+    def _pick_boundary(self, target, event):
+        if self.worker or not self.path:
+            return
+        key, caption, current = target
+        if self.boundary_partner is not None:
+            first = self.boundary_partner
+            self.boundary_partner = None
+            if key[0] != "profile" or key[1] == first:
+                self.boundary_hint.set("Escolha duas faces externas diferentes para a periodicidade.")
+            else:
+                self._apply_boundary(("profile", first), "cyclic", partner=key[1])
+            return
+        self.boundary_view.selected = key
+        self.boundary_view.redraw()
+        self.boundary_hint.set(f"{caption} · {ROLE_LABELS[current]}")
+        menu = self.boundary_menu
+        menu.delete(0, "end")
+        for role, label in ROLE_LABELS.items():
+            if role == "cyclic" and key[0] in ("solid", "cad", "external"):
+                continue
+            caption = "Parede (no-slip)" if role == "wall" else "Deslizamento (slip)" if role == "slip" else label
+            menu.add_command(label=caption, command=lambda r=role: self._apply_boundary(key, r))
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def _apply_boundary(self, key, role, partner=None):
+        try:
+            kind, index, *edge = key
+            if kind == "box":
+                self.boundary_roles = self.boundary_roles.update(index, role)
+            elif kind == "cad":
+                roles = dict(self.volume_roles)
+                roles[index] = role
+                self.volume_roles = tuple(sorted(roles.items()))
+            elif kind == "external":
+                self.external = {**self.external, "roles": {**self.external.get("roles", {}), index: role}}
+            elif kind == "profile":
+                if role == "cyclic" and partner is None:
+                    self.boundary_partner = index
+                    self.boundary_hint.set("Clique na face externa parceira. Use Esc para cancelar.")
+                    return
+                profile = self.profile
+                roles, pairs = list(profile.roles), []
+                for a, b in profile.pairs:
+                    if index in (a, b) or partner in (a, b):
+                        roles[a] = roles[b] = "wall"
+                    else:
+                        pairs.append((a, b))
+                roles[index] = role
+                if partner is not None:
+                    roles[partner] = "cyclic"
+                    pairs.append((index, partner))
+                self.profile = replace(profile, roles=tuple(roles), pairs=tuple(pairs))
+            else:
+                shape = self.solids[index]
+                count = {"rectangle": 4, "triangle": 3, "polygon": len(shape.vertices)}.get(shape.kind, 1)
+                roles = list(shape.edge_roles)
+                if len(roles) <= 1:
+                    roles = (roles or ["wall"]) * count
+                roles[edge[0]] = role
+                roles = tuple(roles) if any(value != "wall" for value in roles) else ()
+                self.solids = (*self.solids[:index], replace(shape, edge_roles=roles), *self.solids[index + 1:])
+                if roles:
+                    self.form["method"][0].set(MESH_METHODS["gmsh"])
+            self.boundary_hint.set(f"{ROLE_LABELS[role]} aplicada. Clique em outra face para continuar.")
+            self._schedule_preview()
+        except ValueError as error:
+            self.boundary_hint.set(str(error))
+
+    def _cancel_periodic_pick(self, _event=None):
+        self.boundary_partner = None
+        self.boundary_hint.set("Clique em uma linha ou face para atribuir a condição.")
+
+    def start_drawing(self, mode, index=None):
+        if not self.viewport.project or not self.viewport.project.geometry.planar or self.worker or self.draw_mode:
+            return
+        profile = domain_profile(self.viewport.project) if mode == "domain" else None
+        points = (list(profile.points) if profile else
+                  list(section(self.solids[index], 96)) if index is not None else [])
+        handles = list(profile.handles) if profile and profile.handles else [None] * len(points)
+        sources = list(range(len(points))) if profile or index is not None else []
+        self._open_draft(mode, index, PathDraft(points, handles, sources, bool(points)), "node" if points else "pen")
+
+    def start_domain_operand(self, operation):
+        if not self.viewport.project or not self.viewport.project.geometry.planar or self.worker or self.draw_mode:
+            return
+        selection = self.solid_list.curselection()
+        if len(selection) > 1:
+            self.geometry_error.set("Selecione um sólido para operar com o domínio, ou clique no fundo para desenhar um operando.")
+            return
+        index = selection[0] if selection else None
+        points = list(section(self.solids[index], 96)) if index is not None else []
+        draft = PathDraft(points, [None] * len(points), [None] * len(points), bool(points))
+        self._open_draft(operation, index, draft, "move" if points else "pen")
+
+    def _open_draft(self, mode, index, draft, tool):
+        self.draw_mode = mode, index
+        self.viewport.draft = draft
+        self.draw_controls.pack(fill="x", pady=(0, 6), before=self.viewport)
+        self.path_tool.set(tool)
+        self._set_path_tool()
+        self._set_project_controls()
+        self.viewport.focus_set()
+
+    def _set_path_tool(self):
+        self.viewport.draft_tool = self.path_tool.get()
+        self.solid_help.configure(text=self._path_help())
+        self.viewport.redraw()
+
+    def _path_help(self):
+        mode, _ = self.draw_mode
+        action = {"union": "União com o domínio", "difference": "Recorte do domínio",
+                  "intersection": "Interseção com o domínio"}.get(mode, "Edição do contorno")
+        instruction = {
+            "pen": "clique para criar nós e clique no primeiro para fechar.",
+            "node": "arraste um nó ou clique na aresta para inserir outro.",
+            "curve": "clique numa aresta e arraste as alças da curva.",
+            "move": "arraste para deslocar a forma inteira.",
+        }[self.viewport.draft_tool]
+        return f"{action} · {instruction}"
+
+    def _straighten_edge(self):
+        draft = self.viewport.draft
+        if draft and draft.edge is not None and draft.handles[draft.edge] is not None:
+            draft.remember()
+            draft.handles[draft.edge] = None
+        self.viewport.redraw()
+
+    def undo_vertex(self):
+        self.viewport._draft_command("undo")
+
+    def cancel_drawing(self):
+        self.draw_mode = self.viewport.draft = None
+        self.draw_controls.pack_forget()
+        self._schedule_preview()
+
+    def reset_profile(self):
+        if not self.path or self.worker or self.draw_mode:
+            return
+        self.profile = None
+        self.cancel_drawing()
+
+    def finish_drawing(self):
+        if not self.draw_mode:
+            return
+        mode, index = self.draw_mode
+        draft = self.viewport.draft
+        try:
+            current = self._input(mesh_only=True)
+            mesh = replace(current.mesh, method="gmsh")
+            profile, solids = self.profile, self.solids
+            if mode in ("union", "difference", "intersection"):
+                result = combine_domain(current, Profile(draft.points, handles=draft.handles), mode, index)
+            elif mode.startswith("domain"):
+                profile = with_boundaries(draft.points, draft.handles, domain_profile(current), draft.sources)
+                result = apply_profile(current, profile, solids)
+            else:
+                name = self.solids[index].name if index is not None else f"Polígono {len(self.solids) + 1}"
+                points, sampled = flatten(draft.points, draft.handles)
+                solid = Solid.polygon(name, points, current.geometry.depth)
+                if index is not None and solids[index].edge_roles:
+                    roles = solids[index].edge_roles
+                    mapped = [roles[origin] if (origin := draft.sources[i]) is not None and origin < len(roles)
+                              else "wall" for i in sampled]
+                    solid = replace(solid, edge_roles=tuple(mapped))
+                solids = (*solids, solid) if index is None else (*solids[:index], solid, *solids[index + 1:])
+                result = replace(current, mesh=mesh, profile=profile, solids=solids, flow=replace(current.flow, adaptive=False))
+        except ValueError as error:
+            self.geometry_error.set(str(error))
+            return
+        self.profile, self.solids, self.parts = result.profile, result.solids, result.parts
+        for key in ("length", "height"):
+            self.form[key][0].set(str(getattr(result.geometry, key)))
+        self.form["method"][0].set(MESH_METHODS["gmsh"])
+        self.cancel_drawing()
+        self._show_solids(index if mode == "solid" and index is not None else None)
+        original = domain_profile(current)
+        if self.profile and len(self.profile.pairs) < len(original.pairs):
+            self.status.set("Contorno atualizado · reveja os pares periódicos afetados")
+
+    def combine_solids(self, operation):
+        selection = self.solid_list.curselection()
+        if len(selection) != 2:
+            self.geometry_error.set("Selecione exatamente dois sólidos com Ctrl. O primeiro da lista é A.")
+            return
+        a, b = selection
+        try:
+            project = self._input(mesh_only=True)
+            shapes = boolean(section(self.solids[a], 96), section(self.solids[b], 96), operation)
+            name = {"union": "União", "difference": "Recorte", "intersection": "Interseção"}[operation]
+            combined = tuple(Solid.polygon(f"{name} {i + 1}", shape, project.geometry.depth)
+                             for i, shape in enumerate(shapes))
+            others = tuple(solid for i, solid in enumerate(self.solids) if i not in selection)
+            replace(project, mesh=replace(project.mesh, method="gmsh"), solids=(*others, *combined),
+                    flow=replace(project.flow, adaptive=False))
+        except ValueError as error:
+            self.geometry_error.set(str(error))
+            return
+        self.solids = (*others, *combined)
+        self.form["method"][0].set(MESH_METHODS["gmsh"])
+        self._show_solids(len(others))
+
+    def choose_gmsh(self):
+        types = [("Executável Gmsh", "*.exe"), ("Todos", "*")] if sys.platform == "win32" else [("Todos", "*")]
+        path = filedialog.askopenfilename(parent=self.root, title="Selecionar executável Gmsh", filetypes=types)
+        if path:
+            self.settings["gmsh_executable"] = path
+            self._persist_settings()
+            self._set_project_controls()
+
+    def open_assembly(self):
+        if not self.path or self.worker or self.draw_mode:
+            return
+        try:
+            project = self._input()
+        except ValueError as error:
+            self.geometry_error.set(str(error))
+            return
+
+        def keep(parts):
+            self.parts = parts
+            self.status.set("Formas guardadas · use Salvar para gravar no projeto")
+
+        def apply(result):
+            self._apply_project_form(result)
+            self.status.set("Geometria construída · confira as condições de contorno antes de simular")
+
+        return AssemblyEditor(self.root, project, self.dark, apply, keep)
+
+    def _selected_solid(self):
+        selection = self.solid_list.curselection()
+        return selection[0] if selection else None
+
+    def _select_solid(self, _event=None):
+        self._set_project_controls()
+        self.viewport.selected_solid = self._selected_solid()
+        self.viewport.redraw()
+
+    def _pick_solid(self, index):
+        self.solid_list.selection_clear(0, "end")
+        if index is not None:
+            self.solid_list.selection_set(index)
+            self.solid_list.see(index)
+        self._select_solid()
+
+    def _transform_solid(self, index, candidate):
+        try:
+            solids = (*self.solids[:index], candidate, *self.solids[index + 1:])
+            updated = replace(self.viewport.project, solids=solids)
+        except ValueError as error:
+            self.geometry_error.set(str(error))
+            return
+        self.geometry_error.set("")
+        self.solids = solids
+        self.viewport.project = updated
+        self.viewport.redraw()
+
+    def _show_solids(self, selected=None):
+        self.solid_list.delete(0, "end")
+        for solid in self.solids:
+            self.solid_list.insert("end", f"{solid.name}  ·  {PRIMITIVES[solid.kind]}")
+        if selected is not None and selected < len(self.solids):
+            self.solid_list.selection_set(selected)
+        self._select_solid()
+        self._schedule_preview()
+
+    def _box(self):
+        dims = [float(self.form[key][0].get().replace(",", ".")) for key in ("length", "height", "depth")]
+        return Box(*dims, self.form["mode"][0].get() == "2D")
+
+    def _uses_assembly(self):
+        method = self.form["method"][0].get()
+        return method == MESH_METHODS["gmsh3d"] or (method == MESH_METHODS["snappy"] and any(
+            part.role == "fluid" and part.shape.kind in VOLUME_KINDS for part in self.parts
+        ))
+
+    def add_solid(self):
+        if self._uses_assembly():
+            editor = self.open_assembly()
+            if editor:
+                editor.groups.select(1)
+            return
+        try:
+            box = self._box()
+        except ValueError as error:
+            self.geometry_error.set(str(error))
+            return
+        kind = next(key for key, label in PRIMITIVES.items() if label == self.primitive.get())
+        if kind == "polygon":
+            self.start_drawing("solid")
+            return
+        radius = min(box.length, box.height, box.depth if kind == "sphere" else float("inf")) / 8
+        a = box.length / 4 if kind in LINEAR_KINDS else radius
+        solid = Solid(kind, f"{PRIMITIVES[kind]} {len(self.solids) + 1}", box.length / 2, box.height / 2, box.depth / 2,
+                      a, box.height / (8 if kind in ("ellipse", "ellipsoid") else 4),
+                      box.depth / (8 if kind == "ellipsoid" else 4))
+        self._solid_dialog(solid, None)
+
+    def edit_solid(self):
+        index = self._selected_solid()
+        if index is not None and self.worker is None:
+            if self.solids[index].kind == "polygon":
+                self.start_drawing("solid", index)
+            else:
+                self._solid_dialog(self.solids[index], index)
+
+    def remove_solid(self):
+        index = self._selected_solid()
+        if index is not None:
+            self.solids = self.solids[:index] + self.solids[index + 1:]
+            self._show_solids()
+
+    def _solid_dialog(self, solid, index):
+        dialog = tk.Toplevel(self.root)
+        dialog.transient(self.root)
+        dialog.title(PRIMITIVES[solid.kind])
+        dialog.grab_set()
+        panel = ttk.Frame(dialog, padding=15)
+        panel.pack(fill="both", expand=True)
+        fields = [("name", "Nome"), ("x", "Centro X (m)"), ("y", "Centro Y (m)")]
+        planar = self.form["mode"][0].get() == "2D"
+        if not planar:
+            fields.append(("z", "Centro Z (m)"))
+        if solid.kind in LINEAR_KINDS:
+            fields.extend((("a", "Comprimento X (m)"), ("b", "Altura Y (m)")))
+        elif solid.kind in ("ellipse", "ellipsoid"):
+            fields.extend((("a", "Semieixo X (m)"), ("b", "Semieixo Y (m)")))
+        else:
+            fields.append(("a", "Raio (m)"))
+        if solid.kind in ("box", "cylinder", "cone", "prism"):
+            fields.append(("c", "Extensão Z (m)"))
+        elif solid.kind == "ellipsoid":
+            fields.append(("c", "Semieixo Z (m)"))
+        values = {}
+        for row, (key, label) in enumerate(fields):
+            ttk.Label(panel, text=label).grid(row=row, column=0, sticky="w", pady=4, padx=(0, 14))
+            var = tk.StringVar(value=str(getattr(solid, key)))
+            ttk.Entry(panel, textvariable=var).grid(row=row, column=1, pady=4)
+            values[key] = var
+        error = tk.StringVar()
+        ttk.Label(panel, textvariable=error, wraplength=285).grid(row=len(fields), columnspan=2, sticky="w")
+
+        def apply():
+            try:
+                model = dict(vars(solid))
+                model.update({key: var.get().strip() if key == "name" else float(var.get().replace(",", "."))
+                              for key, var in values.items()})
+                updated = Solid(**model)
+                updated.check_domain(self._box())
+            except ValueError as exc:
+                error.set(str(exc))
+                return
+            if index is None:
+                selection = len(self.solids)
+                self.solids += (updated,)
+            else:
+                selection = index
+                self.solids = self.solids[:index] + (updated,) + self.solids[index + 1:]
+            dialog.destroy()
+            self._show_solids(selection)
+
+        ttk.Button(panel, text="Aplicar", style="Accent.TButton", command=apply).grid(row=len(fields) + 1, column=1, sticky="e")
+        dialog.bind("<Return>", lambda _: apply())
+        dialog.bind("<Escape>", lambda _: dialog.destroy())
+
+    def _input(self, mesh_only=False):
+        fields = {key: var.get().strip() for key, (var, _) in self.form.items()}
+        planar = fields["mode"] == "2D"
+        method = self._option("method", MESH_METHODS, "uniform")
+        if method not in mesh_methods(planar, imported=self.external is not None,
+                                      legacy=getattr(self, "_legacy_mesh_method", None)):
+            raise ValueError("Escolha um método de malha compatível com a dimensão do projeto.")
+        regime = self._flow_regime()
+        adaptive = planar and method in ADAPTIVE_METHODS and regime == "transient" and self.adaptive.get()
+        fitted_adaptive = adaptive and method in BODY_FITTED_ADAPTIVE_METHODS
+        transient = regime == "transient" or regime.endswith("_transient")
+        turbulent = regime not in ("steady", "transient")
+
+        def number(key):
+            return float(fields[key].replace(",", "."))
+
+        try:
+            geometry = Box(*(number(key) for key in ("length", "height", "depth")), planar)
+            mesh = Resolution(int(fields["nx"]), int(fields["ny"]), 1 if planar else int(fields["nz"]),
+                              method=method, gx=number("gx") if method == "graded" else 1.0,
+                              gy=number("gy") if method == "graded" else 1.0,
+                              gz=number("gz") if method == "graded" and not planar else 1.0,
+                              refinement=int(fields["refinement"]) if method in ("local", "snappy", "snappy2d") else 1,
+                              refine_band=number("refine_band") if method in ("local", "snappy2d", "gmsh") else 0.025,
+                              radial_cells=int(fields["radial_cells"]) if method == "ogrid" else 16,
+                              radial_grading=number("radial_grading") if method == "ogrid" else 3.0,
+                              gmsh_algorithm=self._option("gmsh_algorithm", {key: value[0] for key, value
+                                                                             in GMSH_ALGORITHMS.items()}, "delaunay")
+                              if method == "gmsh" else "delaunay",
+                              gmsh_size=number("gmsh_size") if method in ("gmsh", "gmsh3d", "external") else 0.0,
+                              gmsh_wall_size=number("gmsh_wall_size") if method in ("gmsh", "gmsh3d") else 0.0,
+                              gmsh_quads=method == "gmsh" and self.gmsh_quads.get())
+            reconstruction = self._option("reconstruction", RECONSTRUCTION_MODES, "all")
+            cores = None if mesh_only else int(fields["cores"])
+            flow = self.saved_flow if mesh_only else Flow(
+                inlet_speed=number("inlet_speed"), outlet_pressure=number("outlet_pressure"),
+                viscosity=number("viscosity"), iterations=int(fields["iterations"]),
+                tolerance=number("tolerance"), regime=regime,
+                delta_t=number("delta_t") if transient else self.saved_flow.delta_t,
+                intensity=number("intensity") if turbulent else self.saved_flow.intensity,
+                turbulent_length=number("turbulent_length") if turbulent else self.saved_flow.turbulent_length,
+                outer_correctors=int(fields["outer_correctors"]) if transient else self.saved_flow.outer_correctors,
+                pressure_correctors=int(fields["pressure_correctors"]) if transient else self.saved_flow.pressure_correctors,
+                non_orthogonal=int(fields["non_orthogonal"]),
+                cores=cores, use_gpu=self.use_gpu.get(),
+                adaptive=adaptive,
+                adapt_interval=int(fields["adapt_interval"]) if adaptive else self.saved_flow.adapt_interval,
+                adapt_passes=int(fields["adapt_passes"]) if adaptive else self.saved_flow.adapt_passes,
+                adapt_threshold=number("adapt_threshold") if adaptive and not fitted_adaptive else self.saved_flow.adapt_threshold,
+                adapt_gradient=number("adapt_gradient") if fitted_adaptive else self.saved_flow.adapt_gradient,
+                adapt_coarsen_gradient=(number("adapt_coarsen_gradient") if fields["adapt_coarsen_gradient"] else None)
+                if fitted_adaptive else self.saved_flow.adapt_coarsen_gradient,
+                adapt_refine_percent=number("adapt_refine_percent") if fitted_adaptive else self.saved_flow.adapt_refine_percent,
+                fluid=fields["fluid"], density=number("density"), temperature=number("temperature"),
+                rheology=self.rheology, rheology_coeffs=self.rheology_coeffs,
+                max_courant=number("max_courant") if transient and turbulent else self.saved_flow.max_courant,
+                reconstruction=reconstruction,
+                reconstruction_frames=int(fields["reconstruction_frames"]) if transient and cores > 1
+                and reconstruction == "sample"
+                else self.saved_flow.reconstruction_frames,
+            )
+            if (not planar or method not in ADAPTIVE_METHODS) and flow.adaptive:
+                flow = replace(flow, adaptive=False)
+        except ValueError as error:
+            if str(error).startswith(("could not convert", "invalid literal")):
+                raise ValueError("Preencha os valores numéricos e use inteiros para células e iterações.") from error
+            raise
+        return Project(fields["name"], geometry, mesh, flow, self.solids, self.boundary_roles, self.profile,
+                       self.parts, self.volume_roles, self.external)
+
+    def _option(self, key, options, default):
+        label = self.form[key][0].get()
+        return next((name for name, text in options.items() if text == label), default)
+
+    def _visible_field(self, key, visible, before=None):
+        row = self.field_rows[key]
+        if visible and not row.winfo_manager():
+            options = {"before": before} if before else {}
+            row.pack(fill="x", pady=3, **options)
+        elif not visible and row.winfo_manager():
+            row.pack_forget()
+
+    def _set_project_controls(self):
+        is_open, busy = self.path is not None, self.worker is not None
+        imported = self.external is not None
+        imported_cad = imported and not self.external["name"].lower().endswith(".msh")
+        planar = self.form["mode"][0].get() != "3D"
+        self.assembly_button.configure(state="normal" if is_open and not imported and not busy and not self.draw_mode else "disabled")
+        for button in self.geometry_views:
+            button.configure(state="normal" if is_open and not planar else "disabled")
+        for widget in self.cad_tools:
+            widget.configure(state="normal" if is_open and not imported and planar and not busy and not self.draw_mode else "disabled")
+        kinds = PLANAR_KINDS if planar else VOLUME_KINDS
+        names = tuple(PRIMITIVES[kind] for kind in kinds)
+        self.primitive_picker.configure(values=names, state="readonly" if is_open and not busy else "disabled")
+        if self.primitive.get() not in names:
+            self.primitive.set(names[0])
+        self.add_solid_button.configure(state="normal" if is_open and not imported and not busy else "disabled")
+        state = "normal" if is_open and not busy and self._selected_solid() is not None else "disabled"
+        self.edit_solid_button.configure(state=state)
+        self.remove_solid_button.configure(state=state)
+        self.viewport.manipulation_enabled = is_open and not imported and not busy and not self._uses_assembly()
+        self.solid_help.configure(text=
+            self._path_help() if self.draw_mode else
+            "Em 2D, os sólidos atravessam a espessura. Ajuste suas fronteiras na aba Física." if planar else
+            "A superfície do obstáculo é uma parede sem deslizamento. Use Editar para ajustar o centro em Z.")
+        available = mesh_methods(planar, imported=imported, legacy=getattr(self, "_legacy_mesh_method", None))
+        custom = self.profile or any(solid.kind == "polygon" or solid.edge_roles for solid in self.solids)
+        if planar and custom and not imported:
+            available = {"gmsh": MESH_METHODS["gmsh"]}
+        method_var, method_selector = self.form["method"]
+        method_selector.configure(values=tuple(available.values()))
+        if method_var.get() not in available.values():
+            method_var.set(available["external" if imported else "gmsh" if planar and custom else "uniform"])
+        method = self._option("method", available, "uniform")
+        graded = method == "graded"
+        gmsh = method in ("gmsh", "gmsh3d")
+        for key in ("nx", "ny", "nz"):
+            self._visible_field(key, not gmsh and not imported and (key != "nz" or not planar), self.mesh_help)
+        self._visible_field("gmsh_size", gmsh or imported_cad, self.mesh_help)
+        self._visible_field("gmsh_wall_size", gmsh, self.mesh_help)
+        self._visible_field("gmsh_tools", gmsh or imported_cad, self.mesh_help)
+        self._visible_field("gmsh_algorithm", method == "gmsh", self.mesh_help)
+        for widget in (self.gmsh_picker, self.gmsh_quad_check, self.mesh_periodic, *self.periodic_buttons):
+            widget.configure(state="normal" if is_open and not busy else "disabled")
+        for widget in (self.gmsh_quad_check, self.mesh_periodic, *self.periodic_buttons):
+            if method in ("gmsh3d", "external"):
+                widget.configure(state="disabled")
+        for axis, button in zip((0, 2), self.periodic_buttons):
+            state = "ativa" if self.boundary_roles.faces[axis] == "cyclic" else "inativa"
+            button.configure(text=f"Periódica {'X' if axis == 0 else 'Y'} · {state}")
+        self.mesh_periodic.configure(text=self.periodic_buttons[1].cget("text"))
+        if self.profile:
+            for widget in (*self.periodic_buttons, self.mesh_periodic):
+                widget.configure(state="disabled")
+        self.gmsh_picker.configure(text="Trocar Gmsh" if self.settings.get("gmsh_executable") else "Selecionar Gmsh")
+        self._visible_field("gx", graded, self.mesh_help)
+        self._visible_field("gy", graded, self.mesh_help)
+        self._visible_field("gz", graded and not planar, self.mesh_help)
+        self._visible_field("refinement", method in ("local", "snappy", "snappy2d"), self.mesh_help)
+        self._visible_field("refine_band", method in ("local", "snappy2d", "gmsh"), self.mesh_help)
+        self._visible_field("radial_cells", method == "ogrid", self.mesh_help)
+        self._visible_field("radial_grading", method == "ogrid", self.mesh_help)
+        self.mesh_help.configure(text={
+            "gmsh": "Use 0 para definir tamanhos automaticamente. A faixa controla a transição perto dos sólidos.",
+            "gmsh3d": "Use Montar com formas para definir o volume. Tetraedros com tamanhos em metros (0 = automático).",
+            "uniform": "Espaçamento uniforme em cada eixo.",
+            "graded": "Razão entre a última e a primeira célula. 1 mantém o eixo uniforme.",
+            "local": "Subdivide as células de uma faixa ao redor dos obstáculos no plano XY.",
+            "snappy2d": "Ajusta uma lâmina 3D aos obstáculos e extrai a malha XY em uma camada.",
+            "snappy": "Exige domínio 3D e obstáculos. Refina e ajusta a malha às superfícies.",
+            "ogrid": "2D com um círculo ou elipse. Aumente a concentração para adensar as células junto ao contorno.",
+            "external": (f"{self.external['name']} • " + ("Regenere com o tamanho geral escolhido."
+                         if imported_cad else "A resolução vem do MSH.")) if imported else "",
+        }[method])
+        regime = self._flow_regime()
+        transient = regime == "transient" or regime.endswith("_transient")
+        self._visible_field("intensity", regime not in ("steady", "transient"))
+        self._visible_field("turbulent_length", regime not in ("steady", "transient"))
+        for key in ("delta_t", "outer_correctors", "pressure_correctors"):
+            self._visible_field(key, transient, self.field_rows["non_orthogonal"])
+        self._visible_field("max_courant", transient and regime != "transient", self.field_rows["outer_correctors"])
+        try:
+            parallel = transient and int(self.form["cores"][0].get()) > 1
+        except ValueError:
+            parallel = False
+        reconstruction = self._option("reconstruction", RECONSTRUCTION_MODES, "all")
+        self._visible_field("reconstruction", parallel, self.gpu_toggle)
+        self._visible_field("reconstruction_frames", parallel and reconstruction == "sample", self.gpu_toggle)
+        if parallel and reconstruction != "all":
+            if not self.reconstruction_help.winfo_manager():
+                self.reconstruction_help.pack(anchor="w", pady=(0, 4), before=self.gpu_toggle)
+            self.reconstruction_help.configure(text=(
+                "Para ver a série completa no ParaView, use Case Type → Decomposed Case."
+                if reconstruction == "latest" else "Quadros distribuídos pela série, incluindo o último."))
+        else:
+            self.reconstruction_help.pack_forget()
+        adaptive_reason = (
+            "Abra um projeto 2D." if not is_open else
+            "Selecione uma malha 2D compatível." if not planar or method not in ADAPTIVE_METHODS else
+            "Selecione Laminar e Transiente." if regime != "transient" else ""
+        )
+        adaptive_available = not adaptive_reason
+        self.adaptive_availability.configure(text=adaptive_reason)
+        self.adaptive_toggle.configure(state="normal" if adaptive_available and not busy else "disabled")
+        show_adaptive = adaptive_available and self.adaptive.get()
+        for key in ("adapt_interval", "adapt_passes"):
+            self._visible_field(key, show_adaptive, self.solver_title)
+        fitted = method in BODY_FITTED_ADAPTIVE_METHODS
+        self._visible_field("adapt_threshold", show_adaptive and not fitted, self.solver_title)
+        for key in ("adapt_gradient", "adapt_coarsen_gradient", "adapt_refine_percent", "adapt_help"):
+            self._visible_field(key, show_adaptive and fitted, self.solver_title)
+        self.field_rows["tolerance"].winfo_children()[0].configure(
+            text="Tolerância linear" if transient else "Tolerância SIMPLE")
+        self.field_rows["iterations"].winfo_children()[0].configure(
+            text="Intervalos de saída" if transient and regime != "transient" else
+            "Passos de tempo" if transient else "Iterações máximas")
+        model = self._option("flow_model", FLOW_MODELS, "laminar")
+        solver = "pimpleFoam" if transient else "simpleFoam"
+        self.solver_name.set(solver if model == "laminar" else f"{solver} · {'URANS' if transient else 'RANS'}")
+        self.model_help.configure(text=self._model_descriptions[model])
+        gpu_available = bool(getattr(self.backend, "gpu_bashrc", "") and self.backend.version == "2606")
+        self.gpu_toggle.configure(state="normal" if is_open and not busy and (gpu_available or self.use_gpu.get())
+                                  else "disabled")
+        self.gpu_help.configure(text="Perfil GPU configurado · 1 núcleo" if gpu_available else
+                                "Requer OpenFOAM v2606 compilado com GPU e configurado ao iniciar.")
+        for key, (_, widget) in self.form.items():
+            editable = is_open and not busy and (key != "nz" or not planar)
+            if imported and (key in ("mode", "length", "height", "method") or (key == "depth" and not planar)):
+                editable = False
+            widget.configure(state=("readonly" if key in ("mode", "method", "flow_model", "time_mode",
+                                                           "gmsh_algorithm", "reconstruction") else "normal")
+                             if editable else "disabled")
+        project_state = "normal" if is_open and not busy else "disabled"
+        for widget in (self.fluid_button, self.rheology_button, self.mu_button, self.mesh_suggestion):
+            widget.configure(state=project_state)
+        self.rheology_button.configure(text=f"Reologia: {RHEOLOGY[self.rheology][0]}…")
+        try:
+            nu, rho = (float(self.form[key][0].get().replace(",", ".")) for key in ("viscosity", "density"))
+            self.fluid_details.configure(text=f"Viscosidade dinâmica μ = {nu * rho:.6g} Pa·s")
+        except ValueError:
+            self.fluid_details.configure(text="")
+        self.menus["Arquivo"].entryconfigure("Importar geometria ou malha Gmsh…",
+                                             state="disabled" if busy else "normal")
+        for entry in ("Salvar", "Salvar projeto ZIP…"):
+            self.menus["Arquivo"].entryconfigure(entry, state=project_state)
+        self.menus["Scripts"].entryconfigure("Executar script de geometria…", state="disabled" if imported else project_state)
+        for entry in ("Editar sólido selecionado…", "Remover sólido selecionado"):
+            self.menus["Editar"].entryconfigure(entry, state=self.edit_solid_button.cget("state"))
+        self.menus["Editar"].entryconfigure("Condições de contorno…", state=project_state)
+        self._set_export_state()
+        self.generate_button.configure(state="normal" if is_open and not busy else "disabled")
+        self.simulate_button.configure(state="normal" if is_open and not busy and self.mesh_approved else "disabled")
+        self.menus["Ajuda"].entryconfigure("Diagnóstico do OpenFOAM", state="disabled" if busy else "normal")
+        self.mesh_cancel_button.configure(state="normal" if busy and self.operation == "mesh" else "disabled")
+        self.cancel_button.configure(state="normal" if busy and self.operation == "simulation" else "disabled")
+
+    def _show_report(self, item):
+        self.case = item[0] if item else None
+        project = self.mesh_viewport.project
+        self._refresh_3d_views(project, self.case)
+        mesh = (self.case / "constant/polyMesh" if self.case and project
+                and project.geometry.planar and project.mesh.method in ("ogrid", "local", "snappy2d", "gmsh") else None)
+        try:
+            self.mesh_viewport.set_mesh_result(mesh)
+        except (OSError, ValueError) as error:
+            self.mesh_viewport.set_mesh_result(None)
+            self._put(self.console, f"Visualização da malha indisponível: {error}\n")
+        self.mesh_approved = bool(item and item[1]["status"].startswith("Aprovada"))
+        for key, display in self.mesh_metrics.items():
+            value = item[1]["metrics"].get(key) if item else None
+            display.set("—" if value is None else f"{value:,}".replace(",", ".") if isinstance(value, int)
+                        else f"{value:.3f}".replace(".", ","))
+        self.quality_title.set(item[1]["status"] if item else "Qualidade da malha")
+        self.simulate_button.configure(state="normal" if self.mesh_approved and self.worker is None else "disabled")
+        self.case_button.configure(state="normal" if self.case else "disabled")
+        if not item:
+            self._put(self.report, "Aguardando uma execução de checkMesh para esta configuração.", replace=True)
+            return
+        case, report = item
+        lines = [case.name, ""]
+        for key, value in report["metrics"].items():
+            formatted = str(value) if isinstance(value, int) else f"{value:.8g}"
+            lines.append(f"{key}   {formatted}")
+        total = report["metrics"].get("Células", 0)
+        for kind, count in report["cell_types"].items():
+            lines.append(f"{kind}   {count}" + (f" ({100 * count / total:.2f}%)" if total else ""))
+        if report["failed_checks"] is not None:
+            lines.append(f"Verificações reprovadas   {report['failed_checks']}")
+        if report["messages"]:
+            lines.extend(["", *report["messages"]])
+        self._put(self.report, "\n".join(lines), replace=True)
+
+    def _refresh_3d_views(self, project, case):
+        volume = project is not None and not project.geometry.planar
+        imported = project is not None and project.external is not None
+        cad = imported or (volume and project.mesh.method == "gmsh3d")
+        key = (self.path, project.geometry, project.parts) if cad else None
+        if key != self.cad_mesh_key:
+            self.cad_mesh_key = key
+            self.cad_mesh = self.cad_surface_path = None
+            self.cad_patch_roles = {}
+            self.cad_boundary_view.surface = None
+        mesh = case / "constant/polyMesh" if case and (volume or imported) else None
+        if mesh != self.mesh_surface_path:
+            self.mesh_surface_path = mesh
+            self.mesh_volume.surface = None
+            self.mesh_volume_data = None
+            if mesh:
+                try:
+                    data = VolumeMesh(mesh)
+                    self.mesh_volume_data = data
+                    self.mesh_volume.bounds = data.low, data.high
+                    self.mesh_volume.wire = True
+                    manifest = case / "snappy_obstacles.json"
+                    names = json.loads(manifest.read_text(encoding="utf-8")) if manifest.is_file() else None
+                    original = Project.load(case / "input.json")
+                    self.mesh_obstacles = obstacle_boundaries(data, original, names)
+                    self.mesh_obstacle_summary.set("\n".join(
+                        f"{name}: {sum(len(data.patches[p]) for p in found):,} faces ({', '.join(found)})"
+                        if found else f"{name}: nenhuma face reconhecida"
+                        for name, found in self.mesh_obstacles
+                    ) or "Nenhuma parede de obstáculo identificada.")
+                    self.mesh_section_mode.set("Superfície")
+                    self._draw_mesh_section()
+                    if imported and not volume:
+                        self.mesh_volume.orient("XY")
+                    if cad:
+                        rows = json.loads((case / "volume_patches.json").read_text(encoding="utf-8"))
+                        self.cad_patch_roles = {name: role for name, role, _ in rows}
+                        self.cad_mesh = data
+                        self.cad_surface_path = mesh
+                        self.cad_boundary_view.surface = data.surface(patch_colors=True, only=set(self.cad_patch_roles))
+                        self.cad_boundary_view.bounds = data.low, data.high
+                except (OSError, ValueError, KeyError, IndexError) as error:
+                    self._put(self.console, f"Vista 3D indisponível: {error}\n")
+            self.mesh_volume.schedule()
+        if imported and self.cad_mesh:
+            src = self.cad_surface_path
+            view = self.import_geometry_view
+            if getattr(view, "source", None) != src:
+                view.source = src
+                view.bounds = self.cad_mesh.low, self.cad_mesh.high
+                view.surface = self.cad_mesh.surface(patch_colors=True)
+                view.colors = bytes.fromhex("82bd91") * len(self.cad_mesh.patches)
+                view.caption = project.external["name"]
+                view.orient("Iso" if volume else "XY")
+            self.viewport.pack_forget()
+            if not view.winfo_manager():
+                view.pack(fill="both", expand=True, before=self.solid_help)
+        else:
+            self.import_geometry_view.pack_forget()
+            if not self.viewport.winfo_manager():
+                self.viewport.pack(fill="both", expand=True, before=self.solid_help)
+        if imported and self.cad_patch_roles:
+            if not self.import_groups.winfo_manager():
+                self.import_groups.pack(anchor="w", pady=4, before=self.cad_boundary_view
+                                        if self.cad_boundary_view.winfo_manager() else self.boundary_view
+                                        if self.boundary_view.winfo_manager() else None)
+        else:
+            self.import_groups.pack_forget()
+        if (volume or imported) and mesh and self.mesh_volume_data:
+            self.mesh_viewport.pack_forget()
+            if not self.mesh_sections.winfo_manager():
+                self.mesh_sections.pack(fill="x")
+            if not self.mesh_volume.winfo_manager():
+                self.mesh_volume.pack(fill="both", expand=True)
+        else:
+            self.mesh_sections.pack_forget()
+            self.mesh_volume.pack_forget()
+            if not self.mesh_viewport.winfo_manager():
+                self.mesh_viewport.pack(fill="both", expand=True)
+        if not cad:
+            self.cad_boundary_view.pack_forget()
+            if not self.boundary_view.winfo_manager():
+                self.boundary_view.pack(fill="both", expand=True)
+            return
+        self.boundary_view.pack_forget()
+        if not self.cad_boundary_view.winfo_manager():
+            self.cad_boundary_view.pack(fill="both", expand=True)
+        if self.cad_mesh:
+            roles = project.external.get("roles", {}) if imported else dict(project.volume_roles)
+            self.cad_boundary_view.colors = b"".join(bytes.fromhex(BOUNDARY_COLORS[
+                roles.get(name if imported else int(name.removeprefix("cad_")), self.cad_patch_roles[name])
+                if name in self.cad_patch_roles else "wall"
+            ][1:]) for name in self.cad_mesh.patches)
+            self.cad_boundary_view.caption = "Clique numa face para configurar a fronteira"
+        else:
+            self.cad_boundary_view.caption = "Gere a malha para selecionar as faces do CAD"
+        self.cad_boundary_view.schedule()
+
+    def _pick_cad_face(self, index, event):
+        if self.cad_mesh is None:
+            return
+        name = tuple(self.cad_mesh.patches)[index]
+        if self.external:
+            if name in self.cad_patch_roles:
+                role = self.external.get("roles", {}).get(name, self.cad_patch_roles[name])
+                self._pick_boundary((("external", name), name, role), event)
+            return
+        tag = int(name.removeprefix("cad_"))
+        role = dict(self.volume_roles).get(tag, self.cad_patch_roles[name])
+        self._pick_boundary((("cad", tag), f"Face {tag}", role), event)
+
+    def _show_solution(self, item):
+        previous = getattr(self, "solution_case", None)
+        self.solution_case = item[0] if item else None
+        self.solution_reconstruction = item[1].get("reconstruction") if item else None
+        self.solution_button.configure(state="normal" if item else "disabled")
+        self._set_export_state()
+        self.field_viewer.set_case(self.solution_case, item[1]["time"] if item else None)
+        if self.tabs.select() == str(self.results):
+            self.field_viewer.load()
+        if self.solution_case != previous and self.worker is None:
+            self.solver_history = SolverHistory()
+            self.run_tolerance = self.run_courant = None
+            if item:
+                try:
+                    flow = Project.load(self.solution_case / "input.json").flow
+                    self.solver_history = load_solver_history(self.solution_case, flow)
+                    self.residual_plot.transient = flow.transient
+                    self.run_tolerance = None if flow.transient else flow.tolerance
+                    self.run_courant = flow.max_courant if flow.courant_controlled else None
+                except (OSError, KeyError, ValueError) as error:
+                    self._put(self.console, f"Histórico indisponível: {error}\n")
+            self._update_solver_graph()
+        if not item:
+            message = ("Aguardando a simulação desta configuração." if self.mesh_approved
+                       else "Gere e verifique a malha para iniciar a simulação.")
+            if self.worker is None:
+                self.solver_state.set(message)
+            self._put(self.solution, message, replace=True)
+            return
+        case, result = item
+        transient = result.get("transient", result.get("regime") == "transient")
+        status = ("Simulação transiente concluída" if transient else
+                  "Convergência atingida" if result["converged"] else "Convergência não confirmada pelo solver")
+        stamp = f"t = {result['time']} s" if transient else f"iteração {result['time']}"
+        if self.worker is None:
+            self.solver_state.set(f"{status} · {stamp}")
+        lines = [status, f"Último resultado gravado · {stamp}", case.name, ""]
+        if self.solution_reconstruction:
+            frames = self.solution_reconstruction["frames"]
+            lines.extend([f"Tempos reconstruídos no FoamStudio: {frames}",
+                          "Série completa no ParaView: Case Type → Decomposed Case → Apply.", ""])
+        lines.extend(f"{name}   {value:.8g}" for name, value in result["metrics"].items())
+        if result["residuals"]:
+            lines.extend(["", "Resíduos iniciais do último passo" if transient else "Resíduos iniciais da última iteração"])
+            lines.extend(f"{name}   {value:.4g}" for name, value in result["residuals"].items())
+        self._put(self.solution, "\n".join(lines), replace=True)
+
+    def _set_export_state(self):
+        state = "normal" if self.solution_case and self.worker is None else "disabled"
+        self.export_button.configure(state=state)
+        self.paraview_button.configure(state=state)
+        self.menus["Arquivo"].entryconfigure("Exportar resultados…", state=state)
+
+    def _load_solution(self, project):
+        if project and self.mesh_approved:
+            try:
+                return latest_simulation(self.case, project)
+            except (OSError, ValueError) as error:
+                self._put(self.console, f"Resultado indisponível: {error}\n")
+        return None
+
+    def _load_report(self, project):
+        try:
+            return latest_report(self.path, project, self.backend.version)
+        except (OSError, ValueError) as error:
+            self._put(self.console, f"Relatório indisponível: {error}\n")
+            return None
+
+    def _put(self, widget, text, replace=False):
+        widget.configure(state="normal")
+        if replace:
+            widget.delete("1.0", "end")
+        widget.insert("end", text)
+        widget.see("1.0" if replace else "end")
+        widget.configure(state="disabled")
+
+    def set_theme(self):
+        background, panel, text, muted, accent, active, border, ink = (
+            ("#151B1A", "#202927", "#DCE5DD", "#a6b6a9", "#EDA56B", "#314638", "#3b4940", "#2e1b0e") if self.dark else
+            ("#F5F5EF", "#eaece3", "#293B30", "#53685a", "#B95D21", "#dce8db", "#c7d2c6", "#ffffff")
+        )
+        focus = "#82BD91" if self.dark else "#3D8050"
+        self.root.configure(background=background)
+        self.solver_canvas.configure(background=background)
+        self.style.configure(".", background=background, foreground=text, font=("Segoe UI", 10),
+                             bordercolor=background, lightcolor=background, darkcolor=background, focuscolor=focus)
+        self.style.configure("Header.TFrame", background=panel)
+        self.style.configure("Metric.TFrame", background=panel)
+        self.style.configure("MetricCaption.TLabel", background=panel, foreground=muted, font=("Segoe UI", 9))
+        self.style.configure("MetricValue.TLabel", background=panel, foreground=text,
+                             font=("Segoe UI Variable", 17, "bold"))
+        self.style.configure("RailCaption.TLabel", background=panel, foreground=muted, font=("Segoe UI", 8, "bold"))
+        self.style.configure("Page.TLabel", foreground=text, font=("Segoe UI Variable", 25, "bold"))
+        self.style.configure("Section.TLabel", foreground=muted, font=("Segoe UI Variable", 10, "bold"))
+        self.style.configure("Status.TLabel", background=panel, foreground=muted)
+        self.style.configure("TButton", padding=(11, 6), background=panel, foreground=text, relief="flat",
+                             borderwidth=0, bordercolor=panel, lightcolor=panel, darkcolor=panel)
+        self.style.map("TButton", background=[("active", active)], foreground=[("disabled", muted)],
+                       bordercolor=[("focus", focus), ("active", active)], lightcolor=[], darkcolor=[])
+        self.style.configure("Accent.TButton", foreground=ink, background=accent, font=("Segoe UI", 10, "bold"),
+                             padding=(12, 8))
+        self.style.map("Accent.TButton", background=[("disabled", panel), ("active", accent)],
+                       foreground=[("disabled", muted), ("active", ink)])
+        self.style.configure("Rail.TButton", anchor="w", padding=(14, 9), relief="flat", borderwidth=0,
+                             background=panel, lightcolor=panel, darkcolor=panel)
+        self.style.configure("Selected.Rail.TButton", background=active, foreground="#82BD91" if self.dark else "#3D8050",
+                             font=("Segoe UI Variable", 10, "bold"))
+        self.style.map("Selected.Rail.TButton", background=[("active", active)])
+        self.style.configure("Menu.TMenubutton", background=panel, foreground=text, padding=(10, 5),
+                             borderwidth=0, arrowcolor=muted, lightcolor=panel, darkcolor=panel)
+        self.style.map("Menu.TMenubutton", background=[("active", active)])
+        for menu in (*self.menus.values(), *self.cad_menus, self.boundary_menu):
+            menu.configure(background=panel, foreground=text, activebackground=active, activeforeground=text,
+                           disabledforeground=muted, borderwidth=0, relief="flat")
+        self.style.configure("TEntry", fieldbackground=panel, foreground=text, insertcolor=text,
+                             padding=(7, 4), bordercolor=panel, lightcolor=panel, darkcolor=panel)
+        self.style.configure("TCombobox", fieldbackground=panel, foreground=text, arrowcolor=text,
+                             padding=(7, 4), bordercolor=panel, lightcolor=panel, darkcolor=panel, background=panel)
+        self.style.configure("TSpinbox", fieldbackground=panel, foreground=text, arrowcolor=text,
+                             bordercolor=panel, lightcolor=panel, darkcolor=panel, background=panel)
+        for control in ("TEntry", "TCombobox", "TSpinbox"):
+            self.style.map(control, bordercolor=[("focus", focus), ("!focus", panel)],
+                           lightcolor=[], darkcolor=[])
+        self.style.map("TCombobox", fieldbackground=[("readonly", panel), ("disabled", background)],
+                       foreground=[("readonly", text), ("disabled", muted)])
+        self.style.map("TSpinbox", fieldbackground=[("readonly", panel), ("disabled", background)])
+        self.style.configure("TNotebook", borderwidth=0, tabmargins=0)
+        self.style.map("TNotebook.Tab", background=[("selected", panel), ("active", active)])
+        self.style.configure("TNotebook.Tab", padding=(18, 10), foreground=text, borderwidth=0)
+        self.style.configure("Workspace.TNotebook", borderwidth=0)
+        self.style.configure("Treeview", background=panel, fieldbackground=panel, foreground=text, rowheight=29, borderwidth=0)
+        self.style.configure("Treeview.Heading", background=active, foreground=text, padding=(8, 5), borderwidth=0)
+        self.style.configure("TCheckbutton", indicatorbackground=panel, indicatorforeground=focus)
+        self.style.map("TCheckbutton", indicatorbackground=[("selected", panel), ("!selected", panel)])
+        self.style.configure("Vertical.TScrollbar", background=active, troughcolor=background, arrowcolor=muted,
+                             bordercolor=background, gripcount=0)
+        self.style.configure("Horizontal.TScale", background=active, troughcolor=panel, bordercolor=border)
+        self.style.configure("Console.TPanedwindow", background=background, sashthickness=3)
+        self.console_handle.configure(background=panel)
+        self._paint_console_handle()
+        self.style.configure("Horizontal.TProgressbar", background=accent, troughcolor=background, bordercolor=background)
+        for widget in (self.console, self.report, self.solution):
+            widget.configure(background=panel, foreground=text, selectbackground=active)
+        self.solid_list.configure(background=panel, foreground=text, selectbackground=active, selectforeground=text)
+        self.root.option_add("*TCombobox*Listbox.background", panel)
+        self.root.option_add("*TCombobox*Listbox.foreground", text)
+        self.root.option_add("*TCombobox*Listbox.selectBackground", active)
+        self.root.option_add("*TCombobox*Listbox.selectForeground", text)
+        for view in (self.viewport, self.mesh_viewport, self.boundary_view, self.residual_plot, self.field_viewer):
+            view.dark = self.dark
+            view.redraw()
+        for view in (self.mesh_volume, self.cad_boundary_view, self.import_geometry_view):
+            view.dark = self.dark
+            view.schedule()
+
+    def toggle_theme(self):
+        self.dark = not self.dark
+        self.settings["theme"] = "dark" if self.dark else "light"
+        self._persist_settings()
+        self.set_theme()
+
+    def _persist_settings(self):
+        try:
+            write_json(self.preferences, self.settings)
+        except OSError as error:
+            self._put(self.console, f"Falha ao salvar preferências: {error}\n")
+
+    def _refresh_recent(self):
+        self.recent.configure(values=self.settings.get("recent", []))
+        self.recent.set("Projetos recentes")
+
+    def _open_recent(self, _event):
+        candidate = self.recent.get()
+        if self._can_switch():
+            self._load(Path(candidate))
+        self._refresh_recent()
+
+    def _can_switch(self):
+        if self.worker is not None:
+            self.status.set("Aguarde a execução atual.")
+            return False
+        if self.path is not None:
+            try:
+                if self._input() == Project.load(self.path):
+                    return True
+            except (OSError, ValueError):
+                pass
+            return messagebox.askyesno("Alterações pendentes", "Descartar as alterações ainda não salvas?")
+        return True
+
+    def _load(self, path):
+        try:
+            project = Project.load(path)
+        except (OSError, ValueError) as error:
+            messagebox.showerror("Abrir projeto", str(error))
+            return
+        self.path = path
+        self._apply_project_form(project)
+        prior = [name for name in self.settings.get("recent", []) if name != str(path)]
+        self.settings["recent"] = [str(path), *prior][:10]
+        self._persist_settings()
+        self._refresh_recent()
+        self._show_project_name(project)
+
+    def _apply_project_form(self, project):
+        self._cancel_periodic_pick()
+        self.boundary_view.selected = None
+        self.saved_flow = project.flow
+        self._legacy_mesh_method = project.mesh.method
+        self.solids = project.solids
+        self.parts = project.parts
+        self.volume_roles = project.volume_roles
+        self.external = project.external
+        self.rheology, self.rheology_coeffs = project.flow.rheology, project.flow.rheology_coeffs
+        self.profile = project.profile
+        self.cancel_drawing()
+        self.boundary_roles = project.boundaries
+        self.viewport.fit()
+        self.mesh_viewport.fit()
+        values = {"name": project.name, "mode": "2D" if project.geometry.planar else "3D",
+                  "length": project.geometry.length, "height": project.geometry.height, "depth": project.geometry.depth}
+        values.update(vars(project.mesh))
+        values.update(vars(project.flow))
+        if project.flow.adapt_coarsen_gradient is None:
+            values["adapt_coarsen_gradient"] = ""
+        values["reconstruction"] = RECONSTRUCTION_MODES[project.flow.reconstruction]
+        values.pop("rheology")
+        values.pop("rheology_coeffs")
+        self.use_gpu.set(values.pop("use_gpu"))
+        self.adaptive.set(values.pop("adaptive"))
+        self.gmsh_quads.set(values.pop("gmsh_quads"))
+        values["method"] = MESH_METHODS[project.mesh.method]
+        values["gmsh_algorithm"] = GMSH_ALGORITHMS[project.mesh.gmsh_algorithm][0]
+        regime = values.pop("regime")
+        model = regime.removesuffix("_transient") if project.flow.ras_model else "laminar"
+        values["flow_model"] = FLOW_MODELS[model]
+        values["time_mode"] = "Transiente" if project.flow.transient else "Permanente"
+        for key, value in values.items():
+            self.form[key][0].set(str(value))
+        self._show_solids()
+
+    def _show_project_name(self, project):
+        self.project_title.set(project.name)
+        self.root.title(f"{project.name} · FoamStudio")
+        self.status.set(f"{project.name}  •  {self.path.name}")
+
+    def new(self):
+        if not self._can_switch():
+            return
+        name = filedialog.asksaveasfilename(initialdir=self.workspace, initialfile="Canal retangular.foamstudio.json",
+                                            defaultextension=".foamstudio.json", title="Novo projeto",
+                                            filetypes=[("Projeto FoamStudio", "*.foamstudio.json")])
+        if name:
+            path = Path(name)
+            try:
+                if path.exists():
+                    raise FileExistsError("Use outro nome ou abra o projeto existente.")
+                Project(path.name.removesuffix(".foamstudio.json")).save(path)
+                self._load(path)
+            except (OSError, ValueError) as error:
+                messagebox.showerror("Criar projeto", str(error))
+
+    def import_gmsh(self):
+        if self.worker or not self._can_switch():
+            return
+        filename = filedialog.askopenfilename(parent=self.root, title="Importar do Gmsh",
+                    filetypes=[("Gmsh / CAD", "*.msh *.geo *.geo_unrolled *.step *.stp *.brep *.iges *.igs")])
+        if not filename:
+            return
+        source = Path(filename)
+        dialog, panel = panel_for(self.root, "Importar do Gmsh")
+        ttk.Label(panel, text=source.name, style="Section.TLabel").pack(anchor="w")
+        dimension = tk.StringVar(value=self.form["mode"][0].get() or "2D")
+        units = tk.StringVar(value="m")
+        for title, variable, choices in (("Dimensão da malha", dimension, ("2D", "3D")),
+                                         ("Unidade do arquivo", units, ("m", "cm", "mm", "µm", "pol."))):
+            row = ttk.Frame(panel)
+            row.pack(fill="x", pady=5)
+            ttk.Label(row, text=title).pack(side="left", padx=(0, 12))
+            ttk.Combobox(row, width=9, textvariable=variable, values=choices, state="readonly").pack(side="right")
+        ttk.Label(panel, text="Em 2D, use um plano paralelo a XY. Use GEO autossuficiente ou CAD.",
+                  wraplength=360).pack(anchor="w", pady=7)
+
+        def start():
+            filename = filedialog.asksaveasfilename(parent=dialog, initialdir=self.workspace,
+                        initialfile=f"{source.stem}.foamstudio.json", defaultextension=".foamstudio.json",
+                        title="Salvar projeto importado", filetypes=[("Projeto FoamStudio", "*.foamstudio.json")])
+            if not filename:
+                return
+            target = Path(filename)
+            if target.exists():
+                messagebox.showerror("Importar do Gmsh", "Escolha um nome de projeto novo.", parent=dialog)
+                return
+            gmsh = self.settings.get("gmsh_executable") or os.environ.get("FOAMSTUDIO_GMSH") or shutil.which("gmsh")
+            try:
+                with source.open("rb") as file:
+                    plain = source.suffix.lower() == ".msh" and is_msh22(file.read(128))
+            except OSError as error:
+                messagebox.showerror("Importar do Gmsh", str(error), parent=dialog)
+                return
+            if not plain and not gmsh:
+                gmsh = filedialog.askopenfilename(parent=dialog, title="Selecione o executável do Gmsh")
+                if not gmsh:
+                    return
+                self.settings["gmsh_executable"] = gmsh
+                self._persist_settings()
+            dim = int(dimension.get()[0])
+            scale = {"m": 1., "cm": .01, "mm": .001, "µm": 1e-6, "pol.": .0254}[units.get()]
+            dialog.destroy()
+
+            def convert():
+                def emit(line):
+                    self.events.put(("log", line))
+
+                with TemporaryDirectory(dir=self.workspace) as folder:
+                    project = load_project(source, target.name.removesuffix(".foamstudio.json"), dim, scale,
+                                           Path(folder), emit, self.cancel, gmsh)
+                run_mesh(target, project, self.backend, emit, self.cancel, gmsh_executable=gmsh)
+                project.save(target)
+                return target
+
+            self._start("import", convert)
+
+        ttk.Button(panel, text="Importar e verificar", style="Accent.TButton", command=start).pack(anchor="e")
+
+    def open(self):
+        if not self._can_switch():
+            return
+        path = filedialog.askopenfilename(initialdir=self.workspace, title="Abrir projeto",
+                                           filetypes=[("Projetos FoamStudio", ("*.foamstudio.json", "*.zip")),
+                                                      ("JSON", "*.json"), ("Projeto ZIP", "*.zip")])
+        if not path:
+            return
+        archive = Path(path)
+        if archive.suffix.lower() != ".zip":
+            self._load(archive)
+            return
+        parent = filedialog.askdirectory(initialdir=archive.parent, title="Escolha onde restaurar o projeto")
+        if parent:
+            self._start("restore", lambda: restore_bundle(archive, Path(parent), self.cancel))
+
+    def save(self, mesh_only=False):
+        try:
+            project = self._input(mesh_only=mesh_only)
+            project.save(self.path)
+            self.saved_flow = project.flow
+            self._show_project_name(project)
+            return project
+        except (OSError, ValueError) as error:
+            messagebox.showerror("Salvar projeto", str(error))
+            return None
+
+    def bundle_project(self):
+        if self.path is None or self.worker is not None:
+            return
+        try:
+            project = self._input()
+            report = self._load_report(project)
+            mesh = report[0] if report else None
+            result = latest_simulation(mesh, project) if mesh else None
+        except (OSError, ValueError) as error:
+            messagebox.showerror("Projeto ZIP", str(error))
+            return
+        name = filedialog.asksaveasfilename(parent=self.root, title="Salvar projeto ZIP",
+                                            initialdir=self.path.parent, defaultextension=".zip",
+                                            initialfile=self.path.name.removesuffix(".foamstudio.json") + ".zip",
+                                            filetypes=[("Projeto ZIP", "*.zip")])
+        if name:
+            destination = Path(name)
+
+            def write():
+                save_bundle(destination, project, mesh, result[0] if result else None, self.cancel)
+                self.events.put(("log", f"Projeto salvo em {destination}\n"))
+                return f"Projeto salvo · {destination.name}"
+
+            self._start("bundle", write)
+
+    def save_script_template(self):
+        name = filedialog.asksaveasfilename(title="Salvar modelo de script Python", parent=self.root,
+                                            initialdir=self.workspace, initialfile="canal_com_obstaculo.py",
+                                            defaultextension=".py", filetypes=[("Script Python", "*.py")])
+        if name:
+            try:
+                Path(name).write_text(TEMPLATE, encoding="utf-8", newline="\n")
+                self.status.set(f"Modelo Python salvo · {Path(name).name}")
+            except OSError as error:
+                messagebox.showerror("Modelo Python", str(error))
+
+    def apply_geometry_script(self):
+        if self.path is None or self.worker is not None:
+            return
+        try:
+            project = self._input()
+        except ValueError as error:
+            messagebox.showerror("Script de geometria", str(error))
+            return
+        name = filedialog.askopenfilename(parent=self.root, title="Executar script Python de geometria",
+                                          initialdir=self.path.parent, filetypes=[("Script Python", "*.py")])
+        if not name:
+            return
+
+        def generate():
+            geometry = run_geometry_script(Path(name), project, lambda line: self.events.put(("log", line)),
+                                           self.cancel, workspace=self.workspace)
+            flow = project.flow
+            if flow.adaptive and (not geometry.geometry.planar or geometry.mesh.method not in ADAPTIVE_METHODS):
+                flow = replace(flow, adaptive=False)
+            return replace(geometry, name=project.name, flow=flow)
+
+        self._start("script", generate)
+
+    def _result_export_dialog(self):
+        case = self.solution_case
+        if case is None or self.worker is not None:
+            return
+        formats = {**EXPORT_FORMATS, "all": "Todos os formatos disponíveis"}
+        dialog = tk.Toplevel(self.root, background=self.root.cget("background"))
+        dialog.title("Exportar resultados")
+        dialog.transient(self.root)
+        panel = ttk.Frame(dialog, padding=16)
+        panel.pack(fill="both", expand=True)
+        choice = tk.StringVar(value=formats["openfoam"])
+        ttk.Label(panel, text="Formato").pack(anchor="w", pady=(0, 5))
+        ttk.Combobox(panel, textvariable=choice, state="readonly", width=43,
+                     values=tuple(formats.values())).pack(fill="x")
+        ttk.Label(panel, text="Para abrir no ParaView, selecione OpenFOAM e abra case.foam na pasta exportada.",
+                  wraplength=380, justify="left").pack(anchor="w", pady=(8, 10))
+
+        def begin():
+            parent = filedialog.askdirectory(parent=dialog, title="Escolha a pasta de destino",
+                                             initialdir=self.path.parent)
+            if not parent:
+                return
+            key = next(key for key, label in formats.items() if label == choice.get())
+            base = Path(parent) / f"{case.name}-{key}"
+            destination = base
+            counter = 2
+            while destination.exists():
+                destination = base.with_name(f"{base.name}-{counter}")
+                counter += 1
+            dialog.destroy()
+
+            def write():
+                export_result(case, destination, key, self.backend,
+                              lambda line: self.events.put(("log", line)), self.cancel)
+                self.events.put(("log", f"Resultados exportados em {destination}\n"))
+                return f"Resultados exportados · {destination}"
+
+            self._start("export", write)
+
+        ttk.Button(panel, text="Exportar", style="Accent.TButton", command=begin).pack(anchor="e")
+        dialog.bind("<Escape>", lambda _: dialog.destroy())
+        dialog.grab_set()
+
+    def diagnose(self):
+        def verify():
+            code, message = self.backend.probe()
+            self.events.put(("log", message + "\n"))
+            return (f"OpenFOAM v{self.backend.version} disponível" if code == 0
+                    else "Integração indisponível. Consulte o console.")
+
+        self._start("diagnostic", verify)
+
+    def generate(self):
+        project = self.save(mesh_only=True)
+        if project:
+            project_path = self.path
+
+            def mesh():
+                case = run_mesh(project_path, project, self.backend,
+                                lambda line: self.events.put(("log", line)), self.cancel,
+                                gmsh_executable=self.settings.get("gmsh_executable"))
+                return f"Verificação concluída · {case.name}"
+
+            self._start("mesh", mesh)
+
+    def simulate(self):
+        project = self.save()
+        if project:
+            project_path = self.path
+            transient = project.flow.transient
+            self.residual_plot.transient = transient
+            self.run_tolerance = None if transient else project.flow.tolerance
+            self.run_courant = project.flow.max_courant if project.flow.courant_controlled else None
+            self.solver_history = SolverHistory(project.flow.density, project.flow.adaptive)
+            self.run_solver = project.flow.solver
+
+            def solve():
+                case, result = run_simulation(project_path, project, self.backend,
+                                              lambda line: self.events.put(("log", line)), self.cancel)
+                label = (f"t = {result['time']} s" if transient else
+                         "convergência atingida" if result["converged"] else "convergência não confirmada")
+                return f"Simulação concluída · {label} · {case.name}"
+
+            self._start("simulation", solve)
+
+    def _start(self, operation, function):
+        self.operation = operation
+        self.cancel.clear()
+        if operation == "diagnostic":
+            self.show_console()
+            self.console.focus_set()
+        elif operation in ("mesh", "simulation"):
+            self.tabs.select(self.quality if operation == "mesh" else self.simulation)
+        else:
+            self.show_console()
+        if operation == "simulation":
+            self._update_solver_graph()
+            self.solver_state.set(f"Executando {self.run_solver}…")
+        if operation in ("diagnostic", "mesh", "simulation"):
+            self._put(self.console, "", replace=True)
+        self.status.set({"diagnostic": "Consultando OpenFOAM...", "mesh": "Gerando e verificando malha...",
+                         "simulation": f"Executando {self.solver_name.get()}...", "export": "Exportando resultados...",
+                         "bundle": "Salvando projeto ZIP...", "restore": "Restaurando projeto ZIP...",
+                         "script": "Executando script de geometria...", "import": "Importando geometria ou malha..."}[operation])
+        self.progress.start(12)
+
+        def execute():
+            result = "Execução interrompida."
+            try:
+                result = function()
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                self.events.put(("log", f"\n{error}\n"))
+                result = str(error) if isinstance(error, Cancelled) else "Falha na execução. Consulte o console."
+            finally:
+                self.events.put(("done", result))
+
+        self.worker = threading.Thread(target=execute, daemon=True)
+        self._set_project_controls()
+        self.worker.start()
+
+    def _poll(self):
+        lines = []
+        residuals_changed = False
+        for _ in range(300):
+            try:
+                event, value = self.events.get_nowait()
+            except queue.Empty:
+                break
+            if event == "log":
+                lines.append(value)
+                if self.operation == "simulation":
+                    for line in value.splitlines():
+                        residuals_changed = self.solver_history.add(line) or residuals_changed
+            else:
+                if self.operation == "simulation" and residuals_changed:
+                    self._update_solver_graph()
+                    residuals_changed = False
+                self.worker = None
+                self.progress.stop()
+                if self.operation == "restore" and isinstance(value, Path):
+                    self._load(value)
+                    value = f"Projeto restaurado · {value.parent.name}"
+                elif self.operation == "import" and isinstance(value, Path):
+                    self._load(value)
+                    self.tabs.select(self.quality)
+                    value = "Importação concluída. Confira a qualidade e atribua os grupos em Física."
+                elif self.operation == "script" and isinstance(value, Project):
+                    self._apply_project_form(value)
+                    self.tabs.select(self.geometry)
+                    value = "Geometria atualizada pelo script · salve para gravar"
+                self._set_project_controls()
+                self.status.set(value)
+                if self.operation == "mesh" and value.startswith("Verificação concluída"):
+                    self._refresh_preview()
+                    self.tabs.select(self.quality)
+                if self.operation == "simulation" and value.startswith("Simulação concluída"):
+                    self._show_solution(self._load_solution(self._input()))
+                elif self.operation == "simulation":
+                    self.solver_state.set(value)
+                if getattr(self, "closing", False):
+                    self.root.destroy()
+                    return
+        if lines:
+            self._put(self.console, "".join(lines))
+        if residuals_changed:
+            self._update_solver_graph()
+            step = (f"t = {self.solver_history.time:g} s" if self.residual_plot.transient else
+                    f"iteração {self.solver_history.time:g}")
+            self.solver_state.set(f"Executando {self.run_solver} · {step}")
+        self.root.after(16 if self.worker else 70, self._poll)
+
+    def open_paraview(self):
+        if not self.solution_case:
+            return
+        case = self.solution_case
+        segments = sorted((case / "decomposed").glob("ate_*/case.foam"),
+                          key=lambda marker: float(marker.parent.name.removeprefix("ate_")))
+        if self.solution_reconstruction and len(segments) > 1:
+            dialog, panel = panel_for(self.root, "Abrir transiente adaptativo no ParaView")
+            ttk.Label(panel, text="Escolha o bloco. No ParaView, use Case Type → Decomposed Case → Apply.",
+                      wraplength=390).pack(anchor="w", pady=(0, 8))
+            labels = {f"Bloco {i} · até {marker.parent.name.removeprefix('ate_')} s": marker
+                      for i, marker in enumerate(segments, 1)}
+            chooser = ttk.Combobox(panel, values=tuple(labels), state="readonly", width=38)
+            chooser.current(len(labels) - 1)
+            chooser.pack(fill="x", pady=(0, 8))
+
+            def launch_segment():
+                marker = labels[chooser.get()]
+                dialog.destroy()
+                self._launch_paraview(marker, decomposed=True)
+
+            ttk.Button(panel, text="Abrir no ParaView", command=launch_segment).pack(anchor="e")
+            return
+        marker = segments[0] if segments else case / "case.foam"
+        self._launch_paraview(marker, decomposed=bool(segments or (self.solution_reconstruction and processor_results(case))))
+
+    def _launch_paraview(self, marker, *, decomposed=False):
+        binary = self.settings.get("paraview_executable") or shutil.which("paraview")
+        if not binary or not Path(binary).is_file():
+            binary = filedialog.askopenfilename(parent=self.root, title="Selecione o executável do ParaView",
+                                               filetypes=[("Executável", "*.exe"), ("Todos", "*")])
+        if not binary:
+            return
+        try:
+            if not marker.is_file():
+                raise FileNotFoundError(f"Arquivo de entrada ausente: {marker}")
+            if decomposed:
+                messagebox.showinfo("Série transiente no ParaView",
+                                    "No painel Properties, selecione Case Type → Decomposed Case e clique em Apply.",
+                                    parent=self.root)
+            subprocess.Popen([binary, f"--data={marker.resolve()}"])
+        except OSError as error:
+            messagebox.showerror("ParaView", str(error))
+            return
+        self.settings["paraview_executable"] = binary
+        self._persist_settings()
+
+    def open_case(self, solution=False):
+        case = self.solution_case if solution else self.case
+        if not case:
+            return
+        try:
+            if sys.platform == "win32":
+                os.startfile(case)
+            else:
+                subprocess.Popen(["xdg-open", str(case)])
+        except OSError as error:
+            messagebox.showerror("Abrir pasta do caso", str(error))
+
+    def close(self):
+        if self.worker is not None:
+            self.closing = True
+            self.cancel.set()
+            self.status.set("Aguardando o encerramento da execução...")
+        elif self._can_switch():
+            self.root.destroy()
+
+
+def launch(backend, *, workspace=None, smoke_test=False):
+    root = tk.Tk()
+    if smoke_test:
+        root.withdraw()
+        with TemporaryDirectory() as directory:
+            app = Studio(root, backend, Path(directory))
+            app.tabs.select(app.quality)
+            root.update()
+            root.destroy()
+        return 0
+    Studio(root, backend, workspace)
+    root.mainloop()
+    return 0

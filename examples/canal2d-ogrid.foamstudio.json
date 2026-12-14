@@ -1,0 +1,35 @@
+{
+  "schema": 1,
+  "name": "Canal 2D com cilindro",
+  "geometry": {
+    "length": 0.6,
+    "height": 0.36,
+    "depth": 0.02,
+    "planar": true
+  },
+  "mesh": {
+    "nx": 48,
+    "ny": 14,
+    "nz": 1,
+    "method": "ogrid",
+    "radial_cells": 18,
+    "radial_grading": 4.0
+  },
+  "flow": {
+    "regime": "transient",
+    "inlet_speed": 0.2,
+    "viscosity": 0.001,
+    "delta_t": 0.01,
+    "iterations": 80
+  },
+  "solids": [
+    {
+      "kind": "circle",
+      "name": "Cilindro",
+      "x": 0.27,
+      "y": 0.18,
+      "z": 0.01,
+      "a": 0.04
+    }
+  ]
+}

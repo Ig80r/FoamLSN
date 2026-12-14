@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "name": "Canal 2D com cilindro · Snappy",
+  "geometry": {
+    "length": 1.0,
+    "height": 0.2,
+    "depth": 0.02,
+    "planar": true
+  },
+  "mesh": {
+    "nx": 120,
+    "ny": 24,
+    "nz": 1,
+    "method": "snappy2d",
+    "refinement": 1,
+    "refine_band": 0.008
+  },
+  "solids": [
+    {
+      "kind": "circle",
+      "name": "Cilindro",
+      "x": 0.6607361963190184,
+      "y": 0.10122699386503069,
+      "z": 0.01,
+      "a": 0.03889793215740229
+    }
+  ]
+}

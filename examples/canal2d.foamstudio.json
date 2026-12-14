@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "name": "Canal retangular 2D",
+  "geometry": {
+    "length": 1.0,
+    "height": 0.2,
+    "depth": 0.02,
+    "planar": true
+  },
+  "mesh": {
+    "nx": 60,
+    "ny": 20,
+    "nz": 1
+  }
+}
