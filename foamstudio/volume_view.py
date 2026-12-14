@@ -2,9 +2,10 @@
 
 import ctypes as ct
 import math
+import time
 import tkinter as tk
 from array import array
-from collections import defaultdict
+from collections import defaultdict, OrderedDict
 from dataclasses import dataclass
 from functools import cached_property
 from itertools import pairwise
@@ -13,12 +14,14 @@ from pathlib import Path
 
 from .field_data import read_topology
 from .navigation import Camera, wheel_steps
+from .native import renderer
+from .gpu_view import try_gpu
 from .section_mesh import patches, signed_area, split_cell, turn
 
 
 def _load():
     try:
-        draw = ct.CDLL(str(Path(__file__).with_name("_raster.dll"))).draw_volume
+        draw = renderer().draw_volume
     except (AttributeError, OSError):
         return None
     uint = ct.c_uint32
@@ -46,6 +49,20 @@ class Surface:
                 (ct.c_uint32 * len(labels)).from_buffer(labels))
 
 
+def rasterize_surface(surface, projected, width, height, colors, background, *, wire=False, shaded=True):
+    if _draw is None:
+        return None
+    values = array("d", (v for point in projected for v in point))
+    xy = (ct.c_double * len(values)).from_buffer(values)
+    pixels = ct.create_string_buffer(background * (width*height))
+    labels = (ct.c_uint32 * (width*height))()
+    faces, ids = surface.native
+    if not _draw(xy, faces, len(surface.labels), colors, ids, pixels, labels,
+                 width, height, int(wire)+2*int(shaded)):
+        return None
+    return f"P6\n{width} {height}\n255\n".encode("ascii") + pixels.raw[:-1], labels
+
+
 class VolumeMesh:
     def __init__(self, source):
         self.points, self.faces, self.owners, self.neighbours = read_topology(source)
@@ -71,7 +88,10 @@ class VolumeMesh:
                 for face in self._face_triangles(self.faces[index]):
                     triangles.append(face)
                     labels.append(labels_id)
-        return Surface(tuple(self.points), tuple(triangles), tuple(labels))
+        used = sorted({i for face in triangles for i in face})
+        mapping = {old:new for new,old in enumerate(used)}
+        return Surface(tuple(self.points[i] for i in used),
+                       tuple(tuple(mapping[i] for i in face) for face in triangles),tuple(labels))
 
     def _face_triangles(self, face):
         if len(face) == 3:
@@ -90,7 +110,24 @@ class VolumeMesh:
             polygons = (order,)
         return tuple((poly[0], a, b) for poly in polygons for a, b in pairwise(poly[1:]))
 
+    @cached_property
+    def fast_slicer(self):
+        from .native_cuts import TetSlicer
+        return TetSlicer.build(self)
+
     def slice(self, axis, fraction):
+        if axis not in (0,1,2) or not math.isfinite(fraction) or not 0<=fraction<=1:
+            raise ValueError("Plano de corte inválido.")
+        if not hasattr(self,"_slice_cache"):self._slice_cache=OrderedDict()
+        key=axis,float(fraction)
+        if key not in self._slice_cache:
+            result=self.fast_slicer.slice(axis,fraction) if self.fast_slicer else self._slice_generic(axis,fraction)
+            self._slice_cache[key]=result
+            if len(self._slice_cache)>4:self._slice_cache.popitem(last=False)
+        self._slice_cache.move_to_end(key)
+        return self._slice_cache[key]
+
+    def _slice_generic(self, axis, fraction):
         low, high = self.low[axis], self.high[axis]
         plane = low + fraction * (high - low)
         # Offset a coincident cell face to keep a single value on the section.
@@ -238,17 +275,24 @@ class VolumeView(tk.Canvas):
         self.bounds = None
         self.colors = b""
         self.wire = False
-        self.shaded = False
+        self.shaded = True
         self.camera = Camera()
         self.angle, self.elevation = -.52, .60
         self.drag = self.press = None
         self.image = self.labels = None
         self.job = None
+        self._last_frame=0.0
+        self.interacting = False
+        self.settle_job = None
+        self.hover_job = None
         self.picked, self.moved = picked, moved
         self.caption = ""
         self.legend = None
         self.polylines = ()
+        self.context_lines = ()
         self.bind("<Configure>", self.schedule)
+        self.bind("<Map>", self.schedule)
+        self.bind("<Destroy>", self._cancel_pending)
         self.bind("<ButtonPress-1>", self._begin)
         self.bind("<B1-Motion>", self._orbit)
         self.bind("<ButtonRelease-1>", self._end)
@@ -256,8 +300,17 @@ class VolumeView(tk.Canvas):
         for button in (2, 3):
             self.bind(f"<ButtonPress-{button}>", self._begin)
             self.bind(f"<B{button}-Motion>", self._pan)
+            self.bind(f"<ButtonRelease-{button}>", self._end)
         for event in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
             self.bind(event, self._zoom)
+
+    def _cancel_pending(self, event):
+        if event.widget is self:
+            for name in ("job", "settle_job", "hover_job"):
+                job = getattr(self,name,None)
+                if job is not None:
+                    self.after_cancel(job)
+                    setattr(self,name,None)
 
     def fit(self):
         self.camera.reset()
@@ -274,13 +327,18 @@ class VolumeView(tk.Canvas):
         self.fit()
 
     def schedule(self, _event=None):
+        if not self.winfo_ismapped():
+            return
         if self.job is None:
-            self.job = self.after(16, self.redraw)
+            delay=max(0,round(16-(time.perf_counter()-self._last_frame)*1000))
+            self.job = self.after(delay,self.redraw)
 
     def _begin(self, event):
+        self.focus_set()
         self.press = self.drag = event.x, event.y
 
     def _orbit(self, event):
+        self.interacting = True
         dx, dy = event.x - self.drag[0], event.y - self.drag[1]
         self.angle += dx * .012
         self.elevation = max(-math.pi / 2, min(math.pi / 2, self.elevation + dy * .012))
@@ -288,16 +346,29 @@ class VolumeView(tk.Canvas):
         self.schedule()
 
     def _pan(self, event):
+        self.interacting = True
         self.camera.pan(event.x - self.drag[0], event.y - self.drag[1])
         self.drag = event.x, event.y
         self.schedule()
 
     def _zoom(self, event):
+        self.interacting = True
+        if self.settle_job is not None:
+            self.after_cancel(self.settle_job)
+        self.settle_job = self.after(140, self._settled)
         centre = self.winfo_width() / 2, self.winfo_height() / 2
         self.camera.zoom(event.x, event.y, centre, wheel_steps(event))
         self.schedule()
 
+    def _settled(self):
+        self.settle_job = None
+        self.interacting = False
+        self.schedule()
+
     def at(self, x, y):
+        gpu=getattr(self,"gpu",None)
+        if gpu and gpu.frame.winfo_ismapped():
+            return gpu.pick(x,y)
         if self.labels:
             width, height, labels = self.labels
             if 0 <= x < width and 0 <= y < height:
@@ -306,28 +377,55 @@ class VolumeView(tk.Canvas):
         return next((int(tag[5:]) for item in reversed(hits) for tag in self.gettags(item) if tag.startswith("cell:")), -1)
 
     def _end(self, event):
+        self.interacting = False
+        self.schedule()
         if self.picked and self.press and math.dist(self.press, (event.x, event.y)) < 5:
             index = self.at(event.x, event.y)
             if index >= 0:
                 self.picked(index, event)
 
     def _hover(self, event):
-        if self.moved:
-            self.moved(self.at(event.x, event.y))
+        if not self.moved:
+            return
+        if getattr(self,"gpu",None):
+            if event.state & 0x700 or self.interacting:
+                return
+            if self.hover_job is not None:
+                self.after_cancel(self.hover_job)
+            x,y=event.x,event.y
+            def inspect():
+                self.hover_job=None
+                self.moved(self.at(x,y))
+            self.hover_job=self.after(90,inspect)
+        else:
+            self.moved(self.at(event.x,event.y))
 
     def redraw(self):
+        if self.job is not None:
+            self.after_cancel(self.job)
         self.job = None
+        if not self.winfo_ismapped():
+            return
+        self._last_frame=time.perf_counter()
         self.delete("all")
         self.labels = None
         bg, fg = ("#151B1A", "#DCE5DD") if self.dark else ("#F5F5EF", "#293B30")
         self.configure(background=bg)
         width, height = self.winfo_width(), self.winfo_height()
+        active_gpu=None
+        if getattr(self,"gpu",None) and (self.polylines or not self.surface or not self.surface.triangles):
+            self.gpu.hide()
         if (self.polylines or (self.surface and self.surface.triangles)) and min(width, height) > 8:
             low, high = self.bounds
             cx, cy, cz = ((a + b) / 2 for a, b in zip(low, high))
             a, b = math.cos(self.angle), math.sin(self.angle)
             c, d = math.cos(self.elevation), math.sin(self.elevation)
-            scale = self.camera.scale * .83 * min(width, height) / math.dist(low, high)
+            corners = [(x-cx, y-cy, z-cz) for x in (low[0], high[0])
+                       for y in (low[1], high[1]) for z in (low[2], high[2])]
+            ranges = [(a*x+b*y, (-b*x+a*y)*d+z*c) for x, y, z in corners]
+            px, py = zip(*ranges)
+            scale = self.camera.scale * min(max(1, width-110)/max(1e-12, max(px)-min(px)),
+                                           max(1, height-100)/max(1e-12, max(py)-min(py)))
             ox, oy = self.camera.offset
             ox, oy = width / 2 + ox, height / 2 + oy
             def project(point):
@@ -336,7 +434,13 @@ class VolumeView(tk.Canvas):
                 q = -b*x + a*y
                 return ox + a*x + b*y, oy - q*d - z*c, z*d - q*c
 
-            projected = [project(p) for p in self.surface.points] if self.surface else []
+            gpu=try_gpu(self) if not self.polylines else None
+            if gpu:
+                active_gpu=gpu
+                gpu.render(self.surface,self.colors,width,height,self.bounds,self.angle,self.elevation,
+                           scale,(ox,oy),bytes.fromhex(bg[1:]),
+                           wire=self.wire and not self.surface.outlines,shaded=self.shaded)
+            projected = [project(p) for p in self.surface.points] if self.surface and not gpu else []
             if self.polylines:
                 for axis, color in enumerate(("#efa676", "#89c48e", "#7bb6d9")):
                     high_axis = tuple(high[k] if k == axis else low[k] for k in range(3))
@@ -345,6 +449,8 @@ class VolumeView(tk.Canvas):
                 for path in self.polylines:
                     self.create_line(*(v for p in path for v in project(p)[:2]),
                                      fill="#82bd91" if self.dark else "#347643", width=2, arrow="last")
+            elif gpu:
+                pass
             elif _draw:
                 values = array("d", (v for point in projected for v in point))
                 xy = (ct.c_double * len(values)).from_buffer(values)
@@ -358,15 +464,28 @@ class VolumeView(tk.Canvas):
                     self.create_image(0, 0, image=self.image, anchor="nw")
                     self.labels = width, height, labels
             else:
-                rows = zip(self.surface.triangles, self.surface.labels)
+                # Bound the Tk fallback: drawing one item per triangle is expensive.
+                limit = 1600 if self.interacting else 8000
+                step = max(1, math.ceil(len(self.surface.triangles) / limit))
+                rows = zip(self.surface.triangles[::step], self.surface.labels[::step])
                 for face, group in sorted(rows, key=lambda row: sum(projected[i][2] for i in row[0])):
+                    color = self.colors[3 * group:3 * group + 3]
+                    if self.shaded:
+                        p, q, r = (projected[i] for i in face)
+                        u, v = tuple(b-a for a, b in zip(p, q)), tuple(b-a for a, b in zip(p, r))
+                        normal = tuple(u[(k+1)%3]*v[(k+2)%3]-u[(k+2)%3]*v[(k+1)%3] for k in range(3))
+                        intensity = .48 + .52 * abs(normal[2]) / max(1e-30, math.hypot(*normal))
+                        color = bytes(int(c*intensity) for c in color)
                     self.create_polygon(*(v for i in face for v in projected[i][:2]),
-                                        fill="#" + self.colors[3 * group:3 * group + 3].hex(),
+                                        fill="#" + color.hex(),
                                         outline=bg if self.wire and not self.surface.outlines else "",
                                         tags=f"cell:{group}")
-            if self.surface and self.wire:
+            if self.surface and self.wire and not active_gpu:
                 for start, end in self.surface.outlines:
                     self.create_line(*project(start)[:2], *project(end)[:2], fill="#364b44")
+        if not active_gpu and self.context_lines and self.bounds and self.surface and self.surface.triangles:
+            for start,end in self.context_lines:
+                self.create_line(*project(start)[:2],*project(end)[:2],fill="#678b72",width=1)
         self.create_text(12, 12, text=self.caption, anchor="nw", fill=fg)
         if self.legend and min(width, height) > 100:
             palette, low, high, unit = self.legend
@@ -378,5 +497,17 @@ class VolumeView(tk.Canvas):
             self.create_text(width - 60, 28, text=unit, anchor="nw", fill=fg)
             self.create_text(width - 58, 46, text=f"{high:.4g}", anchor="ne", fill=fg)
             self.create_text(width - 58, height - 53, text=f"{low:.4g}", anchor="se", fill=fg)
-        self.create_text(12, height - 9, text="Arraste: girar  ·  Botão direito: mover  ·  Roda: zoom",
+        if self.bounds and min(width, height) > 100:
+            a, b = math.cos(self.angle), math.sin(self.angle)
+            c, d = math.cos(self.elevation), math.sin(self.elevation)
+            origin = width-59, height-59
+            for label, (x, y, z), color in (("X", (1,0,0), "#eda56b"), ("Y", (0,1,0), "#82bd91"), ("Z", (0,0,1), "#7bb6d9")):
+                end = origin[0]+32*(a*x+b*y), origin[1]-32*((-b*x+a*y)*d+z*c)
+                self.create_line(*origin, *end, fill=color, width=2, arrow="last")
+                self.create_text(end[0], end[1]-7, text=label, fill=color)
+        self.create_text(12, height - 9, text=("Prévia simplificada · " if not _draw and self.surface and len(self.surface.triangles) > 8000 else "") + "Arraste: girar  ·  Botão direito: mover  ·  Roda: zoom",
                          anchor="sw", fill=fg)
+        if active_gpu:
+            active_gpu.world_lines(((self.surface.outlines if self.wire else (),"#364b44",1),
+                                    (self.context_lines,"#678b72",1)))
+            active_gpu.present()

@@ -73,8 +73,7 @@ class BoundaryView(Viewport):
                     distance, hit = d, (key, caption, role)
         return hit
 
-    def redraw(self, event=None):
-        super().redraw(event)
+    def _draw_overlay(self):
         self.targets = []
         if not self.project_point:
             return

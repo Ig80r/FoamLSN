@@ -1,6 +1,186 @@
 # FoamLSN
 
-Interface desktop para preparar, simular e analisar casos CFD com OpenFOAM. O primeiro commit contém a versão 0.20.7, distribuída como FoamStudio.
+![FoamLSN](foamstudio/assets/logo.svg)
+
+Interface desktop para preparar, simular e analisar casos CFD com OpenFOAM.
+
+Versão atual do código: **0.21.0**. Veja o [histórico de mudanças](CHANGELOG.md).
+O projeto foi importado da versão 0.20.7, distribuída como FoamStudio.
+
+
+## Logo, rotação e intercâmbio de geometria
+
+A identidade FoamLSN usa a paleta verde e laranja existente. A logo vetorial está em
+`foamstudio/assets/logo.svg`; o cabeçalho e o ícone da janela usam o mesmo símbolo.
+Os arquivos de imagem acompanham a instalação. Para regenerá-los, execute
+`python packaging/build_brand_assets.py` em um ambiente com Pillow.
+
+No Windows, abra **Abrir-FoamLSN.cmd** para executar o código deste clone.
+O atalho procura o Python do `.venv`, o runtime do FoamStudio instalado e então
+o `pythonw.exe` do PATH. A instalação antiga do programa continua independente.
+
+### Objetos 2D
+
+Em **Montar com formas**, selecione um objeto e informe **Rotação (°)**, ou use
+os botões −15°, +15° e +90°. A alça circular ↻ também gira o objeto pelo mouse;
+Shift limita a rotação a incrementos de 15°. A alça quadrada ajusta o tamanho.
+No editor principal, **Editar → Girar objeto 2D** (Ctrl+R) aplica um incremento
+à seleção. A rotação é anti-horária em torno do centro e fica salva no projeto;
+elipses, polígonos, fronteiras e a malha usam a mesma transformação.
+
+Abra `examples/objetos-rotacionados.foamstudio.json` para experimentar.
+
+### Montagem e visualização 3D
+
+O primeiro volume de fluido do tipo caixa usa as dimensões do projeto. As outras
+primitivas começam com proporções ajustadas ao domínio. Selecione uma forma para
+editar centro e dimensões. Use **Mover em: Vista / XY / XZ / YZ** para escolher o
+plano de arraste; Shift + arrastar mantém o movimento em Z. Um plano visto de
+perfil não permite arraste: mude a vista ou use os campos numéricos.
+
+**Ver através do domínio** mostra a caixa de fluido em aramado para inspecionar
+os obstáculos. Os modos **Sombreado**, **Com arestas** e **Aramado** controlam a
+prévia. As vistas Iso/XY/XZ/YZ, os eixos coloridos e Enquadrar ajudam na orientação.
+O visualizador de malhas e resultados aproveita melhor a área disponível e tem
+sombreamento também quando o renderizador nativo não está presente.
+
+Abra `examples/montagem-3d.foamstudio.json` para experimentar.
+
+### Gmsh e Blender
+
+Em **Arquivo → Exportar geometria / malha**, ou no botão da aba Geometria:
+
+| Saída | Uso |
+| --- | --- |
+| GEO | Geometria nativa editável no Gmsh, com grupos físicos |
+| MSH | Malha 2D ou volumétrica 3D gerada pelo Gmsh, em MSH 2.2 ASCII |
+| STL da geometria | Superfície do domínio fluido após as operações booleanas; em 2D inclui a espessura Z |
+| STL da malha gerada | Superfície externa e contornos dos obstáculos da malha CFD atual, triangulados |
+
+GEO não exige executar o Gmsh. Gerar MSH ou STL da geometria exige selecionar
+`gmsh.exe`; exportar o STL de uma malha já gerada não exige Gmsh ou OpenFOAM.
+Para exportar uma geometria externa importada, gere sua malha e selecione a saída
+STL da malha gerada. As operações rodam em segundo plano e preservam o destino
+anterior se houver falha ou cancelamento.
+
+No Blender, use **Arquivo → Importar → STL**. Os valores exportados estão em
+metros; use escala 1 e unidade metro. STL é uma superfície triangulada: não
+preserva células volumétricas, curvas CAD, materiais ou condições de contorno.
+Use GEO/MSH para manter os grupos físicos no Gmsh.
+
+**Arquivo → Importar Gmsh / CAD / STL** aceita também STL ASCII e binário.
+Selecione 3D e a unidade do arquivo. O STL deve ser um único invólucro fechado,
+conectado e sem arestas não manifold; ele delimita o volume de fluido, e não um
+obstáculo a inserir em um domínio existente. A orientação das faces é corrigida
+antes de remalhar. Buracos, duplicatas e invólucros desconectados são rejeitados
+com uma mensagem específica. Para múltiplos volumes ou cavidades isoladas, use
+STEP ou GEO. Autointerseções e qualidade geométrica ainda dependem da validação
+no Gmsh e do `checkMesh`. Atribua os grupos de entrada e saída na aba Física.
+
+Para rodar os testes de intercâmbio com o Gmsh instalado:
+
+```powershell
+$env:FOAMSTUDIO_GMSH = 'C:\caminho\gmsh.exe'
+python -m unittest discover -s tests -v
+```
+
+
+## Fluidez, alças de dimensão e condições periódicas
+
+Selecione um objeto e arraste as alças **X** e **Y** para alterar somente aquela
+dimensão, mantendo o centro. As alças acompanham a rotação do objeto. Em 3D há
+também uma alça Z. O quadrado no canto continua redimensionando proporcionalmente.
+Ao alongar só um eixo, círculos viram elipses e esferas viram elipsoides.
+Cilindros e cones mantêm seção circular: suas alças X/Y ajustam o raio.
+
+No Windows, as vistas 2D e 3D usam **OpenGL na GPU** automaticamente quando há um
+driver acelerado disponível. A geometria fica armazenada no contexto gráfico;
+girar, mover e ampliar a câmera não reconstrói a malha nem copia um bitmap da
+CPU a cada quadro. A seleção de faces por cor/ID e as alças de edição continuam
+funcionando no mesmo painel. **Ajuda → Diagnóstico da visualização** mostra
+o fabricante, a placa e a versão OpenGL efetivamente usados.
+
+No 2D, a prévia, a montagem, as fronteiras físicas, as arestas das malhas geradas
+e os campos de resultados usam esse mesmo caminho. A triangulação para desenhar
+os campos preserva células côncavas e os IDs de células usados para consultar
+valores. A aceleração não altera o gerador de malha: Gmsh, O-grid, refino local,
+Snappy 2D, uniforme e graduada continuam disponíveis conforme o projeto.
+
+No 3D, as linhas do domínio e dos cortes respeitam a profundidade dos obstáculos;
+as alças de edição continuam visíveis como controles sobrepostos. A superfície
+da malha começa sombreada; marque **Arestas** para mostrar a grade. Os cortes
+X/Y/Z guardam até quatro posições recentes e enviam suas arestas em lote à GPU,
+sem criar milhares de linhas Tkinter a cada movimento da câmera. Os cortes de
+malhas tetraédricas têm cálculo nativo em C quando o componente está disponível;
+malhas poliédricas continuam usando o cálculo geral, incluindo regiões côncavas.
+A posição do corte é aplicada ao soltar a barra; a coordenada acompanha o arraste.
+
+O caminho de CPU continua disponível quando não há contexto OpenGL acelerado.
+Ele usa o renderizador C do projeto, compilado localmente quando necessário se
+há GCC/Clang no PATH. A alternativa em Tkinter limita os triângulos desenhados
+e identifica a prévia simplificada. Para diagnóstico, defina a variável de
+ambiente `FOAMLSN_RENDERER=cpu` antes de iniciar o programa. Essa escolha controla
+a visualização; o perfil GPU do solver é configurado separadamente.
+
+Vistas ocultas não são redesenhadas, arrastes são agrupados e as superfícies
+guardam somente os vértices usados no desenho. A cadência de atualização inclui
+o tempo de renderização, evitando acrescentar outro intervalo inteiro após
+cada quadro.
+
+### Desfazer geometria
+
+Use **Ctrl+Z** ou **Editar → Desfazer geometria** no editor principal. Na montagem,
+há também o botão **Desfazer**. O histórico inclui adição, remoção, duplicação,
+rotação, dimensões, movimento, funções das formas, alterações de contornos e
+pares de fronteiras. Um arraste completo equivale a uma ação, mesmo com muitos
+eventos de mouse. Edições numéricas são agrupadas enquanto o campo está em foco.
+
+O histórico mantém até 60 ações na sessão e reinicia ao abrir outro projeto.
+Na ferramenta de desenho, Ctrl+Z continua desfazendo os passos do contorno;
+os campos físicos de escoamento são preservados ao desfazer a geometria.
+
+### Qualidade da malha 3D
+
+A geração de tetraedros do CAD executa a otimização Netgen do Gmsh antes da
+conversão para OpenFOAM (`Mesh.OptimizeNetgen = 1`). Isso melhora a forma e a
+conectividade local dos tetraedros. A mensagem de qualidade do Gmsh e os critérios
+de volumes finitos do OpenFOAM medem propriedades diferentes: o `checkMesh`
+continua sendo executado com todas as verificações e seus limites originais.
+
+Se a geração com uma versão de Gmsh sem suporte a Netgen falhar, use uma versão
+com esse otimizador. A otimização pode aumentar o tempo de geração; ela roda
+no processo de trabalho, mantendo a interface disponível.
+
+Na aba **Física**, use **Raio X** para ver os obstáculos internos com o contorno
+do domínio em aramado. **Todos os contornos** mostra a superfície externa;
+**Só obstáculos** isola os obstáculos reconhecidos. A lista de patches e
+**Face selecionada** permitem acessar contornos ocultos. Use **Configurar face /
+grupo Gmsh** para editar a condição sem depender do clique na vista.
+
+Para condições periódicas no CAD/Gmsh:
+
+1. Gere a malha uma vez para identificar os nomes das faces/grupos.
+2. Em **Física → Periodicidade**, escolha duas fronteiras planas que coincidam
+   por translação, com normais opostas. Isso também funciona em contornos 2D
+   desenhados, sem depender dos antigos botões X/Y.
+3. Aplique o par, salve e gere novamente a malha. O Gmsh recebe restrições
+   periódicas de superfície/curva, e a conversão verifica os vértices de cada
+   face antes de escrever os patches `cyclic` do OpenFOAM.
+4. Para remover um par de CAD, atribua Parede ou outra condição a uma das faces
+   em **Configurar face / grupo Gmsh**; a parceira também deixa de ser periódica.
+
+A periodicidade implementada é **conforme e por translação**. Um MSH já pronto
+precisa conter a mesma discretização nas duas fronteiras. Se não houver
+correspondência, gere-o no Gmsh com restrições periódicas e importe novamente.
+Para CAD importado, o projeto guarda as entidades dos grupos para aplicar as
+restrições ao remalhar; projetos importados mais antigos podem precisar de nova
+importação para obter esses metadados. Periodicidade rotacional e `cyclicAMI`
+não fazem parte deste fluxo. O solver atual ainda exige entrada e saída; um
+canal totalmente periódico requer também definir a força ou o gradiente de
+pressão que sustenta o escoamento.
+
+Reabra o programa pelo **Abrir-FoamLSN.cmd** depois de atualizar o código, para
+carregar as alterações e o renderizador nativo.
 
 ## Trabalhar em mais de uma estação
 

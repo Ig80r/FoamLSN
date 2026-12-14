@@ -33,6 +33,8 @@ def build(target):
     shutil.copy2(root / "README.md", target)
     subprocess.run(["gcc", "-O3", "-shared", "-std=c11", str(root / "packaging/raster.c"),
                     "-o", str(target / "foamstudio/_raster.dll")], check=True)
+    subprocess.run(["gcc", "-O3", "-shared", "-std=c11", str(root / "packaging/cuts.c"),
+                    "-o", str(target / "foamstudio/_slicer.dll")], check=True)
     subprocess.run([sys.executable, "-c", """
 from foamstudio.raster import PlanarRaster
 renderer = PlanarRaster.build([((0, 0), (1, 0), (1, 1), (0, 1))])

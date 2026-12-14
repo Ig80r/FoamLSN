@@ -9,6 +9,8 @@ from .field_data import FittedMesh, Grid, PlanarMesh, field_data, field_times
 from .navigation import Camera, wheel_steps
 from .project import BODY_FITTED_ADAPTIVE_METHODS, Project
 from .raster import PlanarRaster
+from .gpu_view import try_gpu
+from .planar_view import field_surface
 from .solution_results import FIELD_ORDER, internal_values
 from .streamlines import cell_locator, grid_seeds, trace, velocity_sampler, visible_runs
 from .volume_view import VolumeMesh, VolumeView
@@ -260,6 +262,7 @@ class FieldViewer(ttk.Frame):
         self.frame_status.pack(side="right")
         self._transport_state()
         self.canvas = tk.Canvas(self, highlightthickness=0)
+        self.canvas.schedule=self._schedule_redraw
         self.canvas.pack(fill="both", expand=True)
         self.volume = VolumeView(self, moved=self._probe_volume)
         self.volume_mode = False
@@ -267,8 +270,9 @@ class FieldViewer(ttk.Frame):
         self.volume_surface = None
         self.volume_trace_key = None
         self.canvas.bind("<Configure>", self.redraw)
+        self.canvas.bind("<Map>", self.redraw)
         self.canvas.bind("<Motion>", self.read_cursor)
-        self.canvas.bind("<Leave>", lambda _: self.canvas.delete("cursor"))
+        self.canvas.bind("<Leave>", self._leave_cursor)
         self.pan_pending = False
         self.redraw_job = None
         for button in (1, 2, 3):
@@ -287,6 +291,7 @@ class FieldViewer(ttk.Frame):
             return
         self.pause()
         self.case, self.latest = case, latest
+        self._probe_text=None
         self.grid = self.cache = self.values = None
         self.volume_surface = self.volume.surface = None
         self.volume.polylines = ()
@@ -409,7 +414,7 @@ class FieldViewer(ttk.Frame):
             self.canvas.delete("cursor")
             self.visible = None
             self.pan_pending = True
-            if self.raster:
+            if self.raster or getattr(self.canvas,"gpu",None):
                 self._schedule_redraw()
 
     def _end_pan(self, _event):
@@ -621,13 +626,15 @@ class FieldViewer(ttk.Frame):
         self.stream_key = key
 
     def redraw(self, _event=None):
+        if self.redraw_job is not None:
+            self.after_cancel(self.redraw_job)
+            self.redraw_job=None
         if self.volume_mode:
             self._render_volume()
             return
         canvas = self.canvas
-        if self.redraw_job is not None:
-            self.after_cancel(self.redraw_job)
-            self.redraw_job = None
+        active_gpu=None
+        if not canvas.winfo_ismapped():return
         self.pan_pending = False
         background, text, grid_color = THEMES[self.dark]
         canvas.configure(background=background)
@@ -637,10 +644,12 @@ class FieldViewer(ttk.Frame):
         self.labels = None
         width, height = canvas.winfo_width(), canvas.winfo_height()
         if not self.values:
+            if getattr(canvas,"gpu",None):canvas.gpu.hide()
             message = self.error or ("Carregando os campos do caso." if self.case else "Execute a simulação para visualizar os campos.")
             canvas.create_text(width / 2, height / 2, text=message, fill=text, width=max(40, width - 40))
             return
         if width < 210 or height < 150:
+            if getattr(canvas,"gpu",None):canvas.gpu.hide()
             return
 
         adaptive = isinstance(self.grid, PlanarMesh)
@@ -677,10 +686,23 @@ class FieldViewer(ttk.Frame):
             return
         flat = hi == lo
         field_visible = self.show_field or not self.streamlines.get()
+        active_gpu=try_gpu(canvas)
+        if active_gpu:
+            if getattr(self,"_planar_grid",None) is not self.grid:
+                self._planar_grid=self.grid
+                self._planar_surface=field_surface(self.grid)
+            packed=colors if isinstance(colors,bytes) else b"".join(colors)
+            if not field_visible:packed=bytes.fromhex(background[1:])*len(self.values)
+            active_gpu.render(self._planar_surface,packed,width,height,((x0,y0,0),(x1,y1,0)),0,math.pi/2,
+                              image_width/(x1-x0),((left+right)/2,(top+bottom)/2),bytes.fromhex(background[1:]),
+                              shaded=False,clip=visible if end_x>start_x and end_y>start_y else (0,0,0,0))
+            active_gpu.world_lines(((self._planar_surface.outlines if self.edges.get() and field_visible else (),grid_color,1),))
         if end_x > start_x and end_y > start_y:
             self.visible = visible
             solid = bytes.fromhex(background[1:])
-            if self.raster:
+            if active_gpu:
+                pass
+            elif self.raster:
                 ppm, self.labels = self.raster.render(
                     end_x - start_x, end_y - start_y, image_width / (x1 - x0), image_height / (y1 - y0),
                     (left - start_x - x0 * image_width / (x1 - x0),
@@ -702,15 +724,15 @@ class FieldViewer(ttk.Frame):
                         rows[offset] = b"".join(colors[offset + x] for x in xs)
                     pixels.append(rows[offset])
                 pixels = b"".join(pixels)
-            if self.raster or not fitted:
+            if not active_gpu and (self.raster or not fitted):
                 if not self.raster:
                     ppm = f"P6\n{end_x - start_x} {end_y - start_y}\n255\n".encode("ascii") + pixels
                 self.image = tk.PhotoImage(data=ppm, format="PPM", master=canvas)
                 canvas.create_image(start_x, start_y, image=self.image, anchor="nw", tags="field")
-            if adaptive and not self.raster:
+            if not active_gpu and adaptive and not self.raster:
                 for outline in outlines:
                     canvas.create_line(*outline, fill=grid_color, tags="field")
-            elif not (fitted or adaptive) and self.edges.get() and image_width >= nx * 3 and image_height >= ny * 3:
+            elif not active_gpu and not (fitted or adaptive) and self.edges.get() and image_width >= nx * 3 and image_height >= ny * 3:
                 for x in x_edges[1:-1]:
                     px = left + image_width * (x - x0) / (x1 - x0)
                     if start_x < px < end_x:
@@ -783,9 +805,14 @@ class FieldViewer(ttk.Frame):
         if self.stream_error:
             canvas.create_text(18, height - 10, text=self.stream_error, anchor="sw", fill=text, width=width - 36)
 
+        if getattr(self,"_probe_text",None):
+            canvas.create_text(18,height-13,anchor="sw",fill=text,tags="cursor",text=self._probe_text)
+        if active_gpu:active_gpu.present()
+
     def _set_volume_mode(self, enabled):
         self.volume_mode = enabled
         if enabled:
+            if getattr(self.canvas,"gpu",None):self.canvas.gpu.hide()
             self.canvas.pack_forget()
             self.volume_bar.pack(fill="x")
             self.volume.pack(fill="both", expand=True)
@@ -899,9 +926,16 @@ class FieldViewer(ttk.Frame):
                     outlines.append((i, e, k, e))
         return raster, outlines
 
+    def _leave_cursor(self,_event=None):
+        self._probe_text=None
+        self.canvas.delete("cursor")
+        if getattr(self.canvas,"gpu",None):self._schedule_redraw()
+
     def read_cursor(self, event):
         canvas = self.canvas
+        self._probe_text=None
         canvas.delete("cursor")
+        if getattr(canvas,"gpu",None):self._schedule_redraw()
         if not self.visible:
             return
         start_x, start_y, end_x, end_y = self.visible
@@ -915,7 +949,11 @@ class FieldViewer(ttk.Frame):
             x1, y1, _ = self.grid.high
             point_x = x0 + (event.x - left) * (x1 - x0) / (right - left)
             point_y = y1 - (event.y - top) * (y1 - y0) / (bottom - top)
-            if self.labels is not None:
+            gpu=getattr(canvas,"gpu",None)
+            if gpu and gpu.visible:
+                label=gpu.pick(event.x,event.y)
+                index=label if 0<=label<len(self.values) else None
+            elif self.labels is not None:
                 label = self.labels[(event.y - start_y) * (end_x - start_x) + event.x - start_x]
                 index = label - 1 if label else None
             elif isinstance(self.grid, FittedMesh):
@@ -938,8 +976,10 @@ class FieldViewer(ttk.Frame):
             value = self.values[y * nx + x]
         quantity, unit = QUANTITIES[self.quantity.get()]
         description = "Sólido interno" if value is None else f"{quantity} {value:.6g} {unit}"
+        self._probe_text=f"{cell}   X {point_x:.4g} m   Y {point_y:.4g} m   {description}"
         canvas.create_text(18, canvas.winfo_height() - 13, anchor="sw", fill=THEMES[self.dark][1], tags="cursor",
-                           text=f"{cell}   X {point_x:.4g} m   Y {point_y:.4g} m   {description}")
+                           text=self._probe_text)
+        if getattr(canvas,"gpu",None):self._schedule_redraw()
 
     @staticmethod
     def _cell(pixel, origin, extent, edges):

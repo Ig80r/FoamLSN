@@ -1,6 +1,7 @@
 """Interactive preview derived from the dimensions and requested resolution."""
 
 import math
+import time
 import tkinter as tk
 from dataclasses import replace
 from functools import lru_cache
@@ -8,16 +9,40 @@ from itertools import pairwise
 
 from .field_data import FittedMesh
 from .local_refine import cells_near_walls
-from .navigation import Camera, wheel_steps
+from .manipulation import axis_direction, axis_extent, resize_axis
+from .navigation import Camera, drag_translation, wheel_steps
 from .ogrid import preview_lines
 from .paths import flatten, split_curve
 from .raster import PlanarRaster
 from .surfaces import section, triangles
+from .volume_view import Surface, rasterize_surface
+from .gpu_view import try_gpu
 
 
 @lru_cache(maxsize=32)
 def preview_triangles(solid, geometry):
-    return tuple(triangles(solid, geometry, samples=14, stacks=8))
+    return tuple(triangles(solid, geometry, samples=32, stacks=16))
+
+
+@lru_cache(maxsize=8)
+def preview_surface(shapes, geometry, hidden):
+    points, faces, labels, indices = [], [], [], {}
+    for index, shape in enumerate(shapes):
+        if index in hidden:
+            continue
+        for triangle in preview_triangles(shape, geometry):
+            face = []
+            for point in triangle:
+                if point not in indices:
+                    indices[point] = len(points)
+                    points.append(point)
+                face.append(indices[point])
+            faces.append(tuple(face))
+            labels.append(index)
+    return Surface(tuple(points), tuple(faces), tuple(labels))
+
+
+EMPTY_SURFACE=Surface((),(),())
 
 
 class Viewport(tk.Canvas):
@@ -43,7 +68,14 @@ class Viewport(tk.Canvas):
         self.manipulation_enabled = False
         self.objects = {}
         self.handle = None
+        self.rotation_handle = None
+        self.axis_handles = {}
+        self.render_job = None
+        self._last_frame=0.0
         self.transform = None
+        self.move_plane = "view"
+        self.display_mode = "shaded"
+        self.show_axes = True
         self.draft = None
         self.draft_tool = "pen"
         self.draft_drag = None
@@ -51,18 +83,33 @@ class Viewport(tk.Canvas):
         self.project_point = None
         self.pan_pending = False
         self.zoom_job = None
-        self.bind("<Configure>", self.redraw)
+        self.bind("<Configure>", self.schedule)
+        self.bind("<Map>", self.schedule)
+        self.bind("<Destroy>", self._cancel_pending)
         self.bind("<ButtonPress-1>", self._begin)
         self.bind("<B1-Motion>", self._orbit)
         self.bind("<ButtonRelease-1>", self._release)
         self.bind("<Delete>", lambda _: self._draft_command("remove_node"))
-        self.bind("<Control-z>", lambda _: self._draft_command("undo"))
+        self.bind("<Control-z>", self._undo_draft_key)
         for button in (2, 3):
             self.bind(f"<ButtonPress-{button}>", self._remember)
             self.bind(f"<B{button}-Motion>", self._pan)
             self.bind(f"<ButtonRelease-{button}>", self._release)
         for action in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
             self.bind(action, self._zoom)
+
+    def _cancel_pending(self, event):
+        if event.widget is self:
+            for name in ("render_job", "zoom_job"):
+                job = getattr(self,name,None)
+                if job is not None:
+                    self.after_cancel(job)
+                    setattr(self,name,None)
+
+    def schedule(self, _event=None):
+        if self.winfo_ismapped() and self.render_job is None:
+            delay=max(0,round(16-(time.perf_counter()-self._last_frame)*1000))
+            self.render_job=self.after(delay,self.redraw)
 
     def fit(self, _event=None):
         self.camera.reset()
@@ -103,16 +150,17 @@ class Viewport(tk.Canvas):
         dx, dy = event.x - self.drag[0], event.y - self.drag[1]
         self.camera.pan(dx, dy)
         self._remember(event)
-        if self.show_grid:
+        if self.show_grid and not getattr(self,"gpu",None):
             self.move("scene", dx, dy)
             self.pan_pending = True
         else:
-            self.redraw()
+            self.schedule()
 
     def _remember(self, event):
         self.drag = event.x, event.y
 
     def _begin(self, event):
+        self.focus_set()
         self._remember(event)
         self.transform = None
         if self.draft is not None and self.planar_origin is not None:
@@ -124,13 +172,20 @@ class Viewport(tk.Canvas):
             return
         index = self.selected_solid
         resize = self.handle is not None and math.dist(self.drag, self.handle) <= 11
-        if not resize:
+        rotate = self.rotation_handle is not None and math.dist(self.drag, self.rotation_handle) <= 12
+        axis = next((a for a, (point, _) in self.axis_handles.items() if math.dist(self.drag, point) <= 11), None)
+        if not (resize or rotate or axis is not None):
             hits = [i for i, (polygon, _) in reversed(self.objects.items()) if inside(self.drag, polygon)]
-            index = min(hits, key=lambda i: i in self.scene_wire, default=None)
+            def hit_order(i):
+                shape = self.project.solids[i] if self.scene_shapes is None else self.scene_shapes[i][0]
+                depth = (shape.z*math.sin(self.elevation) -
+                         (shape.y*math.cos(self.angle)-shape.x*math.sin(self.angle))*math.cos(self.elevation))
+                return i in self.scene_wire, -depth
+            index = min(hits, key=hit_order, default=None)
         self.on_select(index)
         if index is not None:
             solid = self.project.solids[index] if self.scene_shapes is None else self.scene_shapes[index][0]
-            self.transform = (index, solid, self.objects[index][1], resize, bool(getattr(event, "state", 0) & 1))
+            self.transform = (index, solid, self.objects[index][1], resize, bool(getattr(event, "state", 0) & 1), rotate, axis)
 
     def _release(self, _event):
         self.draft_drag = None
@@ -158,9 +213,21 @@ class Viewport(tk.Canvas):
                 self.redraw()
             return
         if self.transform is not None:
-            index, solid, centre, resize, shift = self.transform
+            index, solid, centre, resize, shift, rotate, axis = self.transform
             x, y = event.x, event.y
-            if resize:
+            if axis is not None:
+                _, vector = self.axis_handles[axis]
+                length = math.hypot(*vector)
+                delta = ((x-self.drag[0])*vector[0] + (y-self.drag[1])*vector[1]) / max(1e-12, length*length)
+                candidate = resize_axis(solid, axis, delta)
+            elif rotate:
+                current = math.atan2(centre[1] - y, x - centre[0])
+                initial = math.atan2(centre[1] - self.drag[1], self.drag[0] - centre[0])
+                angle = solid.angle + math.degrees(current - initial)
+                if shift:
+                    angle = round(angle / 15) * 15
+                candidate = replace(solid, angle=angle)
+            elif resize:
                 factor = max(0.05, math.dist((x, y), centre) / max(1, math.dist(self.drag, centre)))
                 candidate = replace(solid, a=solid.a * factor, b=solid.b * factor,
                                     c=solid.c if self.project.geometry.planar else solid.c * factor)
@@ -168,20 +235,27 @@ class Viewport(tk.Canvas):
                 scale = self.projection[0] * max(.15, abs(math.cos(self.elevation)))
                 candidate = replace(solid, z=solid.z + (self.drag[1] - y) / scale)
             else:
-                scale, cosine, sine, inclination = self.projection
-                along = (x - self.drag[0]) / scale
-                across = (self.drag[1] - y) / (scale * inclination) if abs(inclination) >= 0.1 else 0
-                candidate = replace(solid, x=solid.x + cosine * along - sine * across,
-                                    y=solid.y + sine * along + cosine * across)
+                planar = self.project.geometry.planar
+                angle, elevation = (0, math.pi / 2) if planar else (self.angle, self.elevation)
+                dx, dy, dz = drag_translation(x - self.drag[0], self.drag[1] - y,
+                                               self.projection[0], angle, elevation,
+                                               "XY" if planar else self.move_plane)
+                candidate = replace(solid, x=solid.x + dx, y=solid.y + dy, z=solid.z + dz)
             self.on_transform(index, candidate)
             return
         if self.project and not self.project.geometry.planar:
             self.angle += (event.x - self.drag[0]) * 0.012
             self.elevation = max(-1.4, min(1.4, self.elevation + (event.y - self.drag[1]) * 0.012))
             self.drag = event.x, event.y
-            self.redraw()
+            self.schedule()
         elif self.project:
             self._pan(event)
+
+    def _undo_draft_key(self,_event=None):
+        if self.draft is not None:
+            self._draft_command("undo")
+            return "break"
+        return None
 
     def _draft_point(self, event):
         x, y = self.planar_origin
@@ -238,6 +312,12 @@ class Viewport(tk.Canvas):
             self.draft_drag = "node", draft.insert(edge, parameter)
 
     def redraw(self, event=None):
+        if self.render_job is not None:
+            self.after_cancel(self.render_job)
+            self.render_job = None
+        if not self.winfo_ismapped():
+            return
+        self._last_frame=time.perf_counter()
         if self.zoom_job is not None:
             self.after_cancel(self.zoom_job)
             self.zoom_job = None
@@ -250,7 +330,11 @@ class Viewport(tk.Canvas):
         self.configure(background=background)
         self.delete("all")
         self.objects.clear()
-        self.handle = None
+        active_gpu=None
+        if getattr(self,"gpu",None) and not self.project:
+            self.gpu.hide()
+        self.handle = self.rotation_handle = None
+        self.axis_handles = {}
         width, height = self.winfo_width(), self.winfo_height()
         method = self.project.mesh.method if self.show_grid and self.project else None
         local = method in ("local", "snappy2d")
@@ -307,8 +391,18 @@ class Viewport(tk.Canvas):
         self.planar_origin = screen((0, 0, 0)) if geometry.planar else None
         self.project_point = lambda p: screen(tuple(value / maximum for value in p))
 
+        self.world_paths={}
+        if geometry.planar:
+            active_gpu=try_gpu(self)
+            if active_gpu:
+                bounds=(((x0,y0,0),(x1,y1,0)) if self.scene_bounds else
+                        ((0,0,0),(geometry.length,geometry.height,0)))
+                active_gpu.render(EMPTY_SURFACE,b"",width,height,bounds,0,math.pi/2,self.projection[0],
+                                  (width/2+offset_x,height/2+offset_y),bytes.fromhex(background[1:]),shaded=False)
+
         def line(start, end, color, weight=1):
-            self.create_line(*screen(start), *screen(end), fill=color, width=weight)
+            self.world_paths.setdefault((color,weight),[]).append(tuple(tuple(v*maximum for v in p) for p in (start,end)))
+            self.create_line(*screen(start), *screen(end), fill=color, width=weight,tags="world")
 
         if local and geometry.planar and not generated and project.mesh.nx * project.mesh.ny <= 10000:
             nx, ny = project.mesh.nx, project.mesh.ny
@@ -335,11 +429,17 @@ class Viewport(tk.Canvas):
                     fraction = index / count
                 pos = length * fraction
                 line(start(pos), end(pos), grid)
+        mesh_layer=None
         if fitted or generated:
             try:
                 lines = self.fitted_lines if generated else preview_lines(project)
                 shade = "#678b72" if self.dark else "#719d79"
-                if generated and self.raster:
+                if active_gpu:
+                    if getattr(self,"_gpu_mesh_source",None) is not lines:
+                        self._gpu_mesh_source=lines
+                        self._gpu_mesh_paths=tuple(tuple((x,y,0) for x,y in path) for path in lines)
+                    mesh_layer=(self._gpu_mesh_paths,shade,1)
+                elif generated and self.raster:
                     ppm, _ = self.raster.render(width, height, scale / maximum, scale / maximum,
                                                 screen((0, 0, 0)), bytes.fromhex(background[1:]),
                                                 stroke=bytes.fromhex(shade[1:]))
@@ -380,9 +480,28 @@ class Viewport(tk.Canvas):
                 return z * elevation_sin - (y * azimuth_cos - x * azimuth_sin) * elevation_cos
 
             indexed = tuple(sorted(indexed, key=lambda row: depth((row[1][0].x, row[1][0].y, row[1][0].z))))
+            surface = preview_surface(tuple(s for s, _ in shapes), geometry,
+                                      frozenset(range(len(shapes))) if self.display_mode == "wire" else frozenset(self.scene_wire))
+            colors = b"".join(bytes.fromhex(("#eda56b" if i == self.selected_solid else color)[1:])
+                              for i, (_, color) in enumerate(shapes))
+            gpu=try_gpu(self)
+            if gpu:
+                active_gpu=gpu
+                bounds=self.scene_bounds or ((0,0,0),(geometry.length,geometry.height,geometry.depth))
+                gpu.render(surface,colors,width,height,bounds,self.angle,self.elevation,self.projection[0],
+                           (width/2+offset_x,height/2+offset_y),bytes.fromhex(background[1:]),
+                           wire=self.display_mode=="edges")
+                raster=True
+            else:
+                projected = [(*self.project_point(point), depth(point)*self.projection[0]) for point in surface.points]
+                raster = rasterize_surface(surface, projected, width, height, colors, bytes.fromhex(background[1:]))
+                if raster:
+                    self.image = tk.PhotoImage(data=raster[0], format="PPM", master=self)
+                    item = self.create_image(0, 0, image=self.image, anchor="nw")
+                    self.tag_lower(item)
             rendered = []
-            for index, (solid, color) in indexed:
-                if index in self.scene_wire:
+            for index, (solid, color) in (() if raster else indexed):
+                if index in self.scene_wire or self.display_mode == "wire":
                     continue
                 selected = index == self.selected_solid
                 rgb = bytes.fromhex(("#eda56b" if selected else color)[1:])
@@ -402,7 +521,7 @@ class Viewport(tk.Canvas):
                 "#9b580e" if index == self.selected_solid else color
             )
             points, centre = self._draw_solid(solid, geometry, maximum, screen, shade,
-                                              geometry.planar or index in self.scene_wire or index == self.selected_solid)
+                                              geometry.planar or self.display_mode in ("wire", "edges") or index in self.scene_wire or index == self.selected_solid)
             self.objects[index] = (points, centre)
             if not self.show_grid and solid.kind == "polygon" and index == self.selected_solid and self.draft is None:
                 for face, (a, b) in enumerate(pairwise((*points, points[0])), 1):
@@ -414,7 +533,32 @@ class Viewport(tk.Canvas):
             points, _ = self.objects[self.selected_solid]
             x, y = max(p[0] for p in points) + 2, max(p[1] for p in points) + 2
             self.handle = x, y
-            self.create_rectangle(x - 5, y - 5, x + 5, y + 5, outline=background, fill="#f4c166")
+            self.create_rectangle(x - 5, y - 5, x + 5, y + 5, outline=background, fill="#eda56b")
+            shape = shapes[self.selected_solid][0]
+            center_world = (shape.x, shape.y, 0 if geometry.planar else shape.z)
+            center_screen = self.project_point(center_world)
+            for axis in range(2 if geometry.planar else 3):
+                direction = axis_direction(shape, axis)
+                unit_screen = self.project_point(tuple(v+d for v, d in zip(center_world, direction)))
+                vector = tuple(b-a for a, b in zip(center_screen, unit_screen))
+                length = math.hypot(*vector)
+                if length < 1e-5:
+                    continue
+                extent = axis_extent(shape, axis)
+                edge = tuple(v+extent*d for v, d in zip(center_screen, vector))
+                point = tuple(v+14*d/length for v, d in zip(edge, vector))
+                self.axis_handles[axis] = point, vector
+                color = ("#eda56b", "#82bd91", "#7bb6d9")[axis]
+                self.create_line(*edge, *point, fill=color, width=2)
+                self.create_rectangle(point[0]-5, point[1]-5, point[0]+5, point[1]+5, fill=color, outline=background)
+                self.create_text(point[0]+9, point[1]-9, text="XYZ"[axis], fill=color, font=("Segoe UI", 9, "bold"))
+            if geometry.planar:
+                _, centre = self.objects[self.selected_solid]
+                rx, ry = centre[0], min(p[1] for p in points) - 26
+                self.rotation_handle = rx, ry
+                self.create_line(centre[0], min(p[1] for p in points), rx, ry, fill=border, dash=(3, 3))
+                self.create_oval(rx-9, ry-9, rx+9, ry+9, fill=background, outline="#eda56b", width=2)
+                self.create_text(rx, ry, text="↻", fill="#eda56b", font=("Segoe UI", 11, "bold"))
         nz = 1 if geometry.planar else project.mesh.nz
         footer = (f"Malha de base · {project.mesh.nx} × {project.mesh.ny} × {nz}" if self.show_grid
                   else f"{geometry.length:g} × {geometry.height:g} × {geometry.depth:g} m")
@@ -428,14 +572,31 @@ class Viewport(tk.Canvas):
             footer = f"{self.fitted_count} células · 1 camada em Z" if generated else "Geometria pronta para malhar"
         hints = "Roda: zoom · Botão direito: mover vista"
         if self.on_select:
-            hints += " · Arraste o sólido ou a alça"
+            hints += " · Alças X/Y: dimensão · Canto: proporcional"
+            if geometry.planar:
+                hints += " · ↻: rotação (Shift: 15°)"
         if not geometry.planar:
             hints += " · Arraste o fundo para girar"
+        if self.show_axes and not geometry.planar:
+            origin = width - 63, height - 67
+            for label, point, color in (("X", (1, 0, 0), "#eda56b"),
+                                         ("Y", (0, 1, 0), "#82bd91"), ("Z", (0, 0, 1), "#7bb6d9")):
+                px, py = rotate(point)
+                end = origin[0] + px * 36, origin[1] - py * 36
+                self.create_line(*origin, *end, fill=color, width=2, arrow="last", tags="hud")
+                self.create_text(end[0], end[1] - 7, text=label, fill=color, tags="hud")
         self.create_text(18, height - 15, text=footer + "\n" + hints, anchor="sw", fill=foreground,
                          font=("Segoe UI", 9), tags="hud")
         self.addtag_all("scene")
         self.dtag("hud", "scene")
         self.tag_raise("hud")
+        overlay=getattr(self,"_draw_overlay",None)
+        if overlay:overlay()
+        if active_gpu:
+            layers=[(tuple(paths),color,weight) for (color,weight),paths in self.world_paths.items()]
+            if mesh_layer:layers.insert(0,mesh_layer)
+            active_gpu.world_lines(layers)
+            active_gpu.present()
 
     def _draw_solid(self, solid, geometry, length_scale, screen, shade, wire=True):
         def project(point):
@@ -447,7 +608,10 @@ class Viewport(tk.Canvas):
             path = [project(point) for point in points]
             if closed:
                 path.append(path[0])
-            self.create_line(*(coordinate for point in path for coordinate in point), fill=shade, width=2)
+            physical=tuple(points)
+            if closed:physical+=physical[:1]
+            self.world_paths.setdefault((shade,2),[]).append(physical)
+            self.create_line(*(coordinate for point in path for coordinate in point), fill=shade, width=2,tags="world")
 
         low, high = solid.bounds(geometry)
         section_xy = section(solid)
@@ -461,8 +625,8 @@ class Viewport(tk.Canvas):
         if ellipsoid:
             b, c = (solid.a, solid.a) if solid.kind == "sphere" else (solid.b, solid.c)
             angles = [i * math.tau / 48 for i in range(48)]
-            xz = [(solid.x + solid.a * math.cos(t), solid.y, solid.z + c * math.sin(t)) for t in angles]
-            yz = [(solid.x, solid.y + b * math.cos(t), solid.z + c * math.sin(t)) for t in angles]
+            xz = [(*solid.rotate_xy((solid.x + solid.a * math.cos(t), solid.y)), solid.z + c * math.sin(t)) for t in angles]
+            yz = [(*solid.rotate_xy((solid.x, solid.y + b * math.cos(t))), solid.z + c * math.sin(t)) for t in angles]
             outline(xz)
             outline(yz)
             points = [*base, *xz, *yz]

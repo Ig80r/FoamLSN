@@ -119,7 +119,8 @@ def part_profile(shape):
     points = ((x + a, y), (x, y + b), (x - a, y), (x, y - b))
     handles = (((x + a, y + v), (x + u, y + b)), ((x - u, y + b), (x - a, y + v)),
                ((x - a, y - v), (x - u, y - b)), ((x + u, y - b), (x + a, y - v)))
-    return Profile(points, handles=handles)
+    return Profile(tuple(map(shape.rotate_xy, points)),
+                   handles=tuple(tuple(map(shape.rotate_xy, pair)) for pair in handles))
 
 
 def _coincident_sources(points, handles, original):

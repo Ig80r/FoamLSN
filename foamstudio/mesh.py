@@ -215,7 +215,8 @@ def prepare_case(case: Path, project: Project) -> None:
         elif project.mesh.method == "snappy" and analytic_surface(solid, project.geometry, f"solid_{index}"):
             continue
         elif project.mesh.method not in ("ogrid", "snappy2d") and (project.mesh.method == "snappy"
-                or solid.kind in ("ellipse", "triangle", "cone", "prism", "ellipsoid")):
+                or solid.kind in ("ellipse", "triangle", "cone", "prism", "ellipsoid")
+                or (solid.angle and solid.kind in ("rectangle", "box"))):
             surfaces = case / "constant" / "triSurface"
             surfaces.mkdir(parents=True, exist_ok=True)
             options = stl_resolution(project, solid) if project.mesh.method == "snappy" else {}

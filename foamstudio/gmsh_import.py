@@ -13,10 +13,11 @@ from .backend import Cancelled
 from .geometry import PATCH_TYPES, foam_vector
 from .gmsh_mesh import execute_gmsh
 from .project import Box, Project, Resolution, write_json
+from .periodic import coupling_entry, order_faces
 from .section_mesh import connectivity, signed_area, split_cell, write_planar
 
 
-GEOMETRIES = {".geo", ".geo_unrolled", ".step", ".stp", ".brep", ".iges", ".igs"}
+GEOMETRIES = {".stl", ".geo", ".geo_unrolled", ".step", ".stp", ".brep", ".iges", ".igs"}
 CELL_FACES = {
     4: ((0, 2, 1), (0, 1, 3), (1, 2, 3), (2, 0, 3)),
     5: ((0, 3, 2, 1), (4, 5, 6, 7), (0, 1, 5, 4), (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7)),
@@ -34,7 +35,7 @@ def is_msh22(data):
     return bool(re.match(rb"\$MeshFormat\r?\n2\.2\s+0\s+8\b", data))
 
 
-def create_msh(asset, case, emit, cancel, executable=None, *, size=0):
+def create_msh(asset, case, emit, cancel, executable=None, *, size=0, pairs=()):
     if cancel.is_set():
         raise Cancelled("Importação cancelada.")
     kind = Path(asset["name"]).suffix.lower()
@@ -44,12 +45,36 @@ def create_msh(asset, case, emit, cancel, executable=None, *, size=0):
         result.write_bytes(data)
         return result
     if kind not in GEOMETRIES | {".msh"}:
-        raise ValueError("Selecione um arquivo GEO, STEP, BREP, IGES ou MSH.")
+        raise ValueError("Selecione um arquivo GEO, STEP, BREP, IGES, STL ou MSH.")
     gmsh = executable or os.environ.get("FOAMSTUDIO_GMSH") or shutil.which("gmsh")
     if not gmsh:
         raise ValueError("Selecione o executável Gmsh para malhar CAD ou converter MSH 4/binário.")
     source = case / ("imported" + kind)
     source.write_bytes(data + b"\n" if kind in (".geo", ".geo_unrolled") else data)
+    if kind == ".stl":
+        from .exchange import closed_stl, read_stl, stl_volume_script, write_triangles
+        if asset["dimension"] != 3:
+            raise ValueError("STL representa uma superfície 3D. Selecione a dimensão 3D.")
+        faces = closed_stl(read_stl(data))
+        write_triangles(source, faces)
+        coords = [p for face in faces for p in face]
+        span = max(max(axis)-min(axis) for axis in zip(*coords))
+        target_size = size / asset["scale"] if size else span / 18
+        source = case / "stl-volume.geo"
+        source.write_text(stl_volume_script("imported.stl", target_size), encoding="ascii")
+    if pairs and kind != ".msh":
+        entities = asset.get("patch_entities", {})
+        command = "Include" if source.suffix == ".geo" else "Merge"
+        rows = [f'{command} "{source.name}";']
+        for a,b,shift in pairs:
+            if not entities.get(a) or len(entities[a]) != len(entities.get(b, ())):
+                raise ValueError("Reimporte o CAD para identificar as entidades dos grupos periódicos.")
+            dimension = "Surface" if asset["dimension"] == 3 else "Curve"
+            rows.append(f"Periodic {dimension} {{{', '.join(map(str, entities[b]))}}} = "
+                        f"{{{', '.join(map(str, entities[a]))}}} Translate "
+                        "{" + ", ".join(f"{v/asset['scale']:.17g}" for v in shift) + "};")
+        source = case / "periodic-import.geo"
+        source.write_text("\n".join(rows)+"\n", encoding="ascii")
     if kind == ".msh":
         operation = ["-save"]
     else:
@@ -95,6 +120,28 @@ def read_msh(path, scale):
     return nodes, records, groups
 
 
+def boundary_names(msh, dimension):
+    _, records, groups = msh
+    names = {}
+    for kind, physical, entity, _ in records:
+        if kind not in ((2,3) if dimension == 3 else (1,)):
+            continue
+        group = (physical > 0, physical if physical > 0 else entity)
+        if group not in names:
+            original = (groups.get((dimension - 1, physical), f"physical_{physical}") if physical > 0
+                        else f"{'surface' if volume else 'curve'}_{entity}")
+            plain = unicodedata.normalize("NFKD", original).encode("ascii", "ignore").decode("ascii")
+            name = re.sub(r"[^a-zA-Z0-9_]+", "_", plain).strip("_") or "boundary"
+            if name[0].isdigit():
+                name = "patch_" + name
+            if name in names.values() or name in ("frontAndBack", "defaultFaces"):
+                name = f"{name}_{group[1]}"
+                while name in names.values():
+                    name += "_"
+            names[group] = name
+    return names
+
+
 def mesh_parts(msh, dimension):
     nodes, records, groups = msh
     volume = any(kind in CELL_FACES for kind, *_ in records)
@@ -114,23 +161,11 @@ def mesh_parts(msh, dimension):
         raise ValueError("O arquivo MSH contém uma referência a nó inexistente.") from error
     cells = [(kind, tuple(index[tag] for tag in keys)) for kind, keys in shapes]
     boundary = {}
-    names = {}
+    names = boundary_names(msh, dimension)
     for kind, physical, entity, keys in records:
         if kind not in ((2, 3) if volume else (1,)) or not all(tag in index for tag in keys):
             continue
         group = (physical > 0, physical if physical > 0 else entity)
-        if group not in names:
-            original = (groups.get((dimension - 1, physical), f"physical_{physical}") if physical > 0
-                        else f"{'surface' if volume else 'curve'}_{entity}")
-            plain = unicodedata.normalize("NFKD", original).encode("ascii", "ignore").decode("ascii")
-            name = re.sub(r"[^a-zA-Z0-9_]+", "_", plain).strip("_") or "boundary"
-            if name[0].isdigit():
-                name = "patch_" + name
-            if name in names.values() or name in ("frontAndBack", "defaultFaces"):
-                name = f"{name}_{group[1]}"
-                while name in names.values():
-                    name += "_"
-            names[group] = name
         key = tuple(sorted(index[tag] for tag in keys))
         if key in boundary and boundary[key] != names[group]:
             raise ValueError("Uma entidade de contorno pertence a grupos físicos sobrepostos.")
@@ -150,7 +185,15 @@ def load_project(source, name, dimension, scale, scratch, emit, cancel, executab
     asset = {"name": source.name, "data": base64.b64encode(source.read_bytes()).decode("ascii"),
              "dimension": dimension, "scale": scale}
     path = create_msh(asset, scratch, emit, cancel, executable)
-    points, _, _ = mesh_parts(read_msh(path, scale), dimension)
+    msh = read_msh(path, scale)
+    points, _, _ = mesh_parts(msh, dimension)
+    names = boundary_names(msh, dimension)
+    entities = defaultdict(set)
+    for kind,physical,entity,_ in msh[1]:
+        if kind in ((2,3) if dimension == 3 else (1,)):
+            key = (physical > 0, physical if physical > 0 else entity)
+            entities[names[key]].add(entity)
+    asset["patch_entities"] = {name: sorted(values) for name,values in entities.items()}
     if source.suffix.lower() == ".msh" and not is_msh22(base64.b64decode(asset["data"])):
         asset["data"] = base64.b64encode(path.read_bytes()).decode("ascii")
     box = bounds(points, dimension)
@@ -173,6 +216,11 @@ def write_2d(project, output, header, points, cells, boundary):
     adjacent = connectivity(faces)
     names = {key: boundary.get(key, "defaultFaces") for key, owners in adjacent.items() if len(owners) == 1}
     specs = patch_specs(set(names.values()), project)
+    if project.patch_pairs:
+        grouped = defaultdict(list)
+        for key,name in names.items():
+            grouped[name].append((0,tuple(key)))
+        order_faces(grouped,points,project.patch_pairs)
     write_planar(project, output, header, xy, faces, names, {name: role for name, role, _ in specs}, adjacent)
     return specs
 
@@ -211,6 +259,7 @@ def write_3d(project, output, header, points, cells, boundary):
     for key, entry in sides.items():
         groups[boundary.get(key, "defaultFaces")].append(entry)
     specs = patch_specs(groups, project)
+    order_faces(groups, points, project.patch_pairs)
     interior.sort()
     owners = [a for a, _, _ in interior]
     neighbours = [b for _, b, _ in interior]
@@ -218,7 +267,7 @@ def write_3d(project, output, header, points, cells, boundary):
     patches = []
     for name, role, _ in specs:
         rows = groups[name]
-        patches.append(f"{name} {{ type {PATCH_TYPES[role]}; nFaces {len(rows)}; startFace {len(faces)}; }}")
+        patches.append(f"{name} {{ type {PATCH_TYPES[role]};{coupling_entry(name, project.patch_pairs)} nFaces {len(rows)}; startFace {len(faces)}; }}")
         owners.extend(owner for owner, _ in rows)
         faces.extend(face for _, face in rows)
     output.mkdir(parents=True)
@@ -238,7 +287,7 @@ def write_3d(project, output, header, points, cells, boundary):
 def generate_import(project, case, output, header, emit, cancel, executable):
     asset = project.external
     emit(f"Importando {asset['name']} em {asset['dimension']}D.\n")
-    path = create_msh(asset, case, emit, cancel, executable, size=project.mesh.gmsh_size)
+    path = create_msh(asset, case, emit, cancel, executable, size=project.mesh.gmsh_size, pairs=project.patch_pairs)
     parts = mesh_parts(read_msh(path, asset["scale"]), asset["dimension"])
     bounds(parts[0], asset["dimension"])
     writer = write_2d if asset["dimension"] == 2 else write_3d

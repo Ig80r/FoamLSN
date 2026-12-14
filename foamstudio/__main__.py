@@ -8,6 +8,7 @@ import sys
 import threading
 from pathlib import Path
 
+from . import __version__
 from .backend import DEFAULT_FOAM_RC, FOAM_VERSIONS, Cancelled, OpenFoam
 from .mesh import run_mesh
 from .project import Box, Project, Resolution
@@ -24,6 +25,7 @@ def installation():
 def main():
     installed = installation()
     parser = argparse.ArgumentParser(prog="foamstudio")
+    parser.add_argument("--version", action="version", version=f"FoamLSN {__version__}")
     parser.add_argument("--smoke-test", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--distro", default=installed.get("distro", ""), help="Distribuição WSL.")
     parser.add_argument("--bashrc", default=installed.get("bashrc", DEFAULT_FOAM_RC),

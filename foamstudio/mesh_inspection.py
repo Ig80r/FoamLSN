@@ -51,3 +51,15 @@ def on_surface(shape, point, tol):
         if abs(signed) <= tol:
             side = True
     return side or abs(abs(z) - c / 2) <= tol
+
+
+def outer_patches(mesh):
+    """Patches wholly on one bounding-box plane; useful for an X-ray view."""
+    tolerance = max(1e-12,math.dist(mesh.low,mesh.high)*1e-7)
+    result=set()
+    for name,span in mesh.patches.items():
+        nodes={p for i in span for p in mesh.faces[i]}
+        if nodes and any(all(abs(mesh.points[p][axis]-value)<=tolerance for p in nodes)
+                         for axis in range(3) for value in (mesh.low[axis],mesh.high[axis])):
+            result.add(name)
+    return result

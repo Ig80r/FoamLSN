@@ -6,7 +6,7 @@ from itertools import pairwise
 
 def section(solid, count=48):
     if solid.kind == "polygon":
-        return tuple((solid.x + x * solid.a, solid.y + y * solid.b) for x, y in solid.vertices)
+        return tuple(solid.rotate_xy((solid.x + x * solid.a, solid.y + y * solid.b)) for x, y in solid.vertices)
     if solid.kind in ("triangle", "prism"):
         points = ((-solid.a / 2, -solid.b / 2), (solid.a / 2, -solid.b / 2), (0, solid.b / 2))
     elif solid.kind in ("rectangle", "box"):
@@ -16,7 +16,7 @@ def section(solid, count=48):
         b = solid.b if solid.kind in ("ellipse", "ellipsoid") else solid.a
         points = ((solid.a * math.cos(theta), b * math.sin(theta))
                   for theta in (i * math.tau / count for i in range(count)))
-    return tuple((solid.x + x, solid.y + y) for x, y in points)
+    return tuple(solid.rotate_xy((solid.x + x, solid.y + y)) for x, y in points)
 
 
 def triangles(solid, box, *, samples=48, padding=0.01, stacks=24):
@@ -32,7 +32,7 @@ def triangles(solid, box, *, samples=48, padding=0.01, stacks=24):
             phi = math.pi * (step / stacks - 0.5)
             cos_phi = math.cos(phi)
             rings.append(tuple(
-                (x + a * cos_phi * math.cos(theta), y + b * cos_phi * math.sin(theta), z + c * math.sin(phi))
+                (*solid.rotate_xy((x + a * cos_phi * math.cos(theta), y + b * cos_phi * math.sin(theta))), z + c * math.sin(phi))
                 for theta in (i * math.tau / count for i in range(count))
             ))
     else:

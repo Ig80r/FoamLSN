@@ -9,6 +9,7 @@ from .geometry import PATCH_TYPES, VOLUME_KINDS, foam_vector
 from .gmsh_mesh import run_gmsh
 from .project import write_json
 from .surfaces import section
+from .periodic import coupling_entry, order_faces
 
 
 def active_parts(parts):
@@ -26,6 +27,7 @@ def build_volumes(project, parts):
     previous = active_parts(project.parts) if project.mesh.method == "gmsh3d" else ()
     roles = project.volume_roles if previous == active_parts(parts) else ()
     return replace(project, geometry=frame, parts=parts, solids=(), profile=None, volume_roles=roles,
+                   patch_pairs=project.patch_pairs if previous == active_parts(parts) else (),
                    mesh=replace(project.mesh, method="gmsh3d"), flow=replace(project.flow, adaptive=False))
 
 
@@ -54,6 +56,8 @@ def _shape_script(shape, tag):
     rows = [f"{tag} = newv; {name}({tag}) = {{{_values(*data)}}};"]
     if shape.kind == "ellipsoid":
         rows.append(f"Dilate {{{{{_values(x, y, z)}}}, {{{_values(a, b, c)}}}}} {{ Volume{{{tag}}}; }}")
+    if shape.angle:
+        rows.append(f"Rotate {{{{0, 0, 1}}, {{{_values(x, y, z)}}}, {math.radians(shape.angle):.17g}}} {{ Volume{{{tag}}}; }}")
     return rows
 
 
@@ -88,10 +92,14 @@ def volume_script(project):
         "For i In {0:#outer[]-1}",
         "  face = Abs(outer[i]);",
         '  Physical Surface(Sprintf("cad_%g", face)) = {face};', "EndFor",
+        "Mesh.SubdivisionAlgorithm = 0;", "Mesh.RecombineAll = 0;",
         "Mesh.ElementOrder = 1;", "Mesh.MshFileVersion = 2.2;", "Mesh.Binary = 0;", "Mesh.Algorithm3D = 1;",
+        "Mesh.Optimize = 1;", "Mesh.OptimizeNetgen = 1;", "Mesh.OptimizeThreshold = 0.5;",
         f"Mesh.MeshSizeMax = {bulk:.17g};", f"Mesh.MeshSizeMin = {wall:.17g};",
         "Mesh.MeshSizeFromCurvature = 24;",
     ]
+    for a,b,shift in project.patch_pairs:
+        rows.append(f"Periodic Surface {{{int(b.removeprefix('cad_'))}}} = {{{int(a.removeprefix('cad_'))}}} Translate {{{_values(*shift)}}};")
     if project.mesh.gmsh_wall_size:
         rows += ["walls[] = {};", "For i In {0:#outer[]-1}", "  walls[] += {Abs(outer[i])};", "EndFor",
                  "Field[1] = Distance;", "Field[1].SurfacesList = {walls[]};", "Field[1].Sampling = 70;",
@@ -224,6 +232,7 @@ def write_tetra_mesh(path, project, output, header, *, emit=None):
         else:
             role, normal = "wall", None
         specs.append((name, override.get(int(name.removeprefix("cad_")), role), normal))
+    order_faces(groups, points, project.patch_pairs)
     interior.sort()
     owners = [a for a, _, _ in interior]
     neighbours = [b for _, b, _ in interior]
@@ -231,7 +240,7 @@ def write_tetra_mesh(path, project, output, header, *, emit=None):
     boundary = []
     for name, role, _ in specs:
         rows = groups[name]
-        boundary.append(f"{name} {{ type {PATCH_TYPES[role]}; nFaces {len(rows)}; startFace {len(faces)}; }}")
+        boundary.append(f"{name} {{ type {PATCH_TYPES[role]};{coupling_entry(name, project.patch_pairs)} nFaces {len(rows)}; startFace {len(faces)}; }}")
         owners.extend(owner for owner, _ in rows)
         faces.extend(face for _, face in rows)
     output.mkdir(parents=True)

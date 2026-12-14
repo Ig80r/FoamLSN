@@ -6,13 +6,16 @@ from tkinter import ttk
 
 from .cad3d import build_volumes
 from .domain_edit import build_assembly, domain_profile
+from .history import GeometryUndo, undoable
 from .geometry import PART_ROLES, PLANAR_KINDS, PRIMITIVES, VOLUME_KINDS, Part, Solid
 from .shape_presets import PALETTE, primitive
 from .viewport import Viewport
 
 
-class AssemblyEditor:
+class AssemblyEditor(GeometryUndo):
     def __init__(self, parent, project, dark, apply, keep):
+        self._init_undo()
+        self._drag_before=None
         self.project, self.apply, self.keep = project, apply, keep
         self.planar = project.geometry.planar
         kinds = PLANAR_KINDS if self.planar else VOLUME_KINDS
@@ -24,6 +27,7 @@ class AssemblyEditor:
         self.window.transient(parent)
         self.window.grab_set()
         self.window.bind("<Escape>", lambda _: self.window.destroy())
+        self.window.bind("<Control-z>",self.undo_geometry)
         frame = ttk.Frame(self.window, padding=14)
         frame.pack(fill="both", expand=True)
         sidebar = ttk.Frame(frame, padding=(0, 0, 14, 0))
@@ -61,12 +65,14 @@ class AssemblyEditor:
             ttk.Button(actions, text=label, command=lambda r=role: self._set_role(r)).pack(side="left", padx=(0, 4))
         edits = ttk.Frame(sidebar)
         edits.pack(fill="x", pady=(0, 6))
+        self.undo_button=ttk.Button(edits,text="Desfazer",command=self.undo_geometry,state="disabled")
+        self.undo_button.pack(side="left",padx=(0,4))
         ttk.Button(edits, text="Duplicar", command=self._duplicate).pack(side="left")
         ttk.Button(edits, text="Remover", command=self._remove).pack(side="left", padx=4)
         fields = ttk.Frame(sidebar)
         fields.pack(fill="x")
         self.entries = {}
-        fields_to_show = ("name", "x", "y", "a", "b") if self.planar else ("name", "x", "y", "z", "a", "b", "c")
+        fields_to_show = ("name", "x", "y", "a", "b", "angle") if self.planar else ("name", "x", "y", "z", "a", "b", "c")
         for row, name in enumerate(fields_to_show):
             label = ttk.Label(fields)
             label.grid(row=row, column=0, sticky="w", padx=(0, 7), pady=2)
@@ -102,8 +108,65 @@ class AssemblyEditor:
         ttk.Button(footer, text="Construir geometria", style="Accent.TButton", command=self._build).pack(side="right")
         ttk.Button(footer, text="Guardar formas", command=self._keep).pack(side="right", padx=6)
         ttk.Button(footer, text="Cancelar", command=self.window.destroy).pack(side="right")
+        if self.planar:
+            rotate_bar = ttk.Frame(sidebar)
+            rotate_bar.pack(fill="x", pady=(6, 0))
+            ttk.Label(rotate_bar, text="Girar seleção").pack(side="left")
+            for degrees in (-15, 15, 90):
+                ttk.Button(rotate_bar, text=f"{degrees:+}°", width=5,
+                           command=lambda d=degrees: self._rotate(d)).pack(side="left", padx=2)
+        else:
+            self.move_plane = tk.StringVar(value="Vista")
+            ttk.Label(controls, text="Mover em:").pack(side="left", padx=(8, 3))
+            plane = ttk.Combobox(controls, width=5, state="readonly", textvariable=self.move_plane,
+                                  values=("Vista", "XY", "XZ", "YZ"))
+            plane.pack(side="left")
+            plane.bind("<<ComboboxSelected>>", lambda _: setattr(self.canvas, "move_plane",
+                       "view" if self.move_plane.get() == "Vista" else self.move_plane.get()))
+            options = ttk.Frame(view)
+            options.pack(fill="x", pady=(4, 5))
+            self.transparent = tk.BooleanVar(value=True)
+            ttk.Checkbutton(options, text="Ver através do domínio", variable=self.transparent,
+                            command=self._paint).pack(side="left")
+            self.display = tk.StringVar(value="Sombreado")
+            modes = {"Sombreado": "shaded", "Com arestas": "edges", "Aramado": "wire"}
+            display = ttk.Combobox(options, width=14, state="readonly", textvariable=self.display,
+                                    values=tuple(modes))
+            display.pack(side="right")
+            def set_display(_=None):
+                self.canvas.display_mode = modes[self.display.get()]
+                self._paint()
+            display.bind("<<ComboboxSelected>>", set_display)
         self.canvas.pack(fill="both", expand=True)
         self._refresh()
+
+    def _capture_undo(self):
+        return tuple(self.parts)
+
+    def _restore_undo(self,state):
+        self.parts=list(state)
+        self.canvas.transform=None
+        self._refresh((0,) if self.parts else ())
+
+    def _undo_changed(self):
+        if hasattr(self,"undo_button"):
+            self.undo_button.configure(state="normal" if self.undo_history.states else "disabled")
+
+    def undo_geometry(self,_event=None):
+        if self._drag_before is not None:
+            self._finish_drag()
+        selected=self._selected()
+        if len(selected)==1:
+            shape=self.parts[selected[0]].shape
+            pending=any(str(entry.cget("state"))!="disabled" and value.get()!=str(getattr(shape,key))
+                        for key,(_,entry,value) in self.entries.items())
+            if pending:
+                self._selection_changed()
+                self.status.set("Edição dos campos cancelada.")
+                return "break"
+        if self._undo_last():self.status.set("Alteração desfeita · Ctrl+Z")
+        else:self.status.set("Nada para desfazer.")
+        return "break"
 
     def _selected(self):
         return tuple(int(i) for i in self.trees[self._active_role()].selection())
@@ -142,7 +205,7 @@ class AssemblyEditor:
         labels = {"name": "Nome", "x": "Centro X (m)", "y": "Centro Y (m)", "z": "Centro Z (m)",
                   "a": "Raio (m)" if radial else "Semieixo X (m)" if elliptical else "Largura (m)",
                   "b": "Semieixo Y (m)" if elliptical else "Altura (m)",
-                  "c": "Semieixo Z (m)" if kind == "ellipsoid" else "Extensão Z (m)"}
+                  "c": "Semieixo Z (m)" if kind == "ellipsoid" else "Extensão Z (m)", "angle": "Rotação (°)"}
         for name, (label, field, value) in self.entries.items():
             label.configure(text=labels[name])
             enabled = shape and not (radial and name == "b") and not (kind == "sphere" and name == "c")
@@ -156,7 +219,7 @@ class AssemblyEditor:
                   {"fluid": "#367845", "obstacle": "#b95d21", "guide": "#67766d"})
         self.canvas.scene_shapes = tuple((part.shape, colors[part.role]) for part in self.parts)
         self.canvas.scene_wire = ({i for i, p in enumerate(self.parts) if p.role != "obstacle"}
-                                  if not self.planar and self._active_role() == "obstacle" else set())
+                                  if not self.planar and self.transparent.get() else set())
         if frame:
             box = self.project.geometry
             bounds = [part.shape.bounds(box) for part in self.parts]
@@ -170,7 +233,7 @@ class AssemblyEditor:
                     tuple(max((limit, *(high[k] for _, high in bounds))) for k, limit in
                           enumerate((box.length, box.height, box.depth))),
                 )
-        self.canvas.redraw()
+        self.canvas.schedule()
 
     def _pick(self, index):
         if index is None:
@@ -182,12 +245,20 @@ class AssemblyEditor:
         self._selection_changed()
 
     def _transform(self, index, shape):
+        if self._drag_before is None:
+            self._drag_before=tuple(self.parts)
         self.parts[index] = replace(self.parts[index], shape=shape)
         self._paint()
 
     def _finish_drag(self):
+        if self._drag_before is not None:
+            self.undo_history.record(self._drag_before,tuple(self.parts))
+            self._drag_before=None
+            self._undo_changed()
         self._selection_changed()
+        self._paint(frame=True)
 
+    @undoable
     def _add(self):
         kind = self.kinds[self.kind.get()]
         box = self.project.geometry
@@ -198,11 +269,17 @@ class AssemblyEditor:
         if self.planar:
             shape = primitive(kind, name, x, y, box)
         else:
-            a = box.length / 3 if kind in ("box", "prism") else min(radius, box.depth / 3)
-            shape = Solid(kind, name, x, y, box.depth / 2, a, box.height / 2, box.depth / 2)
+            span = min(box.length, box.height, box.depth)
+            a, b, c = ((box.length/3, box.height/3, box.depth/3) if kind in ("box", "prism") else
+                       (span/6, span/6, span/3) if kind in ("cylinder", "cone") else (span/6,)*3)
+            shape = Solid(kind, name, x, y, box.depth / 2, a, b, c)
+            if not self.parts and kind == "box" and self._active_role() == "fluid":
+                shape = Solid(kind, name, box.length/2, box.height/2, box.depth/2,
+                              box.length, box.height, box.depth)
         self.parts.append(Part(shape, self._active_role()))
         self._refresh((len(self.parts) - 1,))
 
+    @undoable
     def _import(self):
         box = self.project.geometry
         if not self.planar:
@@ -220,12 +297,14 @@ class AssemblyEditor:
         self.parts.extend((Part(domain), *(Part(solid, "obstacle") for solid in self.project.solids)))
         self._refresh((start,))
 
+    @undoable
     def _set_role(self, role):
         selected = self._selected()
         for i in selected:
             self.parts[i] = replace(self.parts[i], role=role)
         self._refresh(selected)
 
+    @undoable
     def _edit(self):
         selected = self._selected()
         if len(selected) != 1:
@@ -243,6 +322,15 @@ class AssemblyEditor:
             return
         self._refresh(selected)
 
+    @undoable
+    def _rotate(self, degrees):
+        selected = self._selected()
+        for index in selected:
+            part = self.parts[index]
+            self.parts[index] = replace(part, shape=replace(part.shape, angle=part.shape.angle + degrees))
+        self._refresh(selected)
+
+    @undoable
     def _duplicate(self):
         selected = self._selected()
         start = len(self.parts)
@@ -253,6 +341,7 @@ class AssemblyEditor:
                                                          x=part.shape.x + shift, y=part.shape.y + shift)))
         self._refresh(range(start, len(self.parts)))
 
+    @undoable
     def _remove(self):
         selected = set(self._selected())
         self.parts = [part for i, part in enumerate(self.parts) if i not in selected]

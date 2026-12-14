@@ -136,12 +136,14 @@ class Solid:
     c: float = 1.0
     vertices: tuple = ()
     edge_roles: tuple = ()
+    angle: float = 0.0
 
     def __post_init__(self):
         if self.kind not in PRIMITIVES or not isinstance(self.name, str) or not self.name.strip():
             raise ValueError("Informe o nome e o tipo do sólido.")
-        if any(type(n) not in (int, float) or not math.isfinite(n) for n in (self.x, self.y, self.z, self.a, self.b, self.c)):
+        if any(type(n) not in (int, float) or not math.isfinite(n) for n in (self.x, self.y, self.z, self.a, self.b, self.c, self.angle)):
             raise ValueError("As coordenadas e dimensões do sólido devem ser finitas.")
+        object.__setattr__(self, "angle", self.angle % 360)
         if min(self.a, self.b, self.c) <= 0:
             raise ValueError("As dimensões do sólido devem ser positivas.")
         if self.kind == "polygon":
@@ -169,6 +171,13 @@ class Solid:
         return cls("polygon", name, x + a / 2, y + b / 2, depth / 2, a, b, depth,
                    tuple(((u - x) / a - .5, (v - y) / b - .5) for u, v in contour))
 
+    def rotate_xy(self, point):
+        """Rotate a world XY point around this shape's centre (degrees, CCW)."""
+        angle = math.radians(self.angle)
+        cosine, sine = math.cos(angle), math.sin(angle)
+        x, y = point[0] - self.x, point[1] - self.y
+        return self.x + cosine * x - sine * y, self.y + sine * x + cosine * y
+
     def bounds(self, box):
         if self.kind in LINEAR_KINDS or self.kind == "polygon":
             half = (self.a / 2, self.b / 2, self.c / 2)
@@ -180,6 +189,19 @@ class Solid:
             half = (self.a, self.b, self.c / 2)
         else:
             half = (self.a, self.a, self.c / 2)
+        if self.angle or self.kind == "polygon":
+            if self.kind in LINEAR_KINDS or self.kind == "polygon":
+                from .surfaces import section
+                points = section(self)
+                xs, ys = zip(*points)
+                low = min(xs), min(ys), self.z - half[2]
+                high = max(xs), max(ys), self.z + half[2]
+                return ((*low[:2], 0), (*high[:2], box.depth)) if box.planar else (low, high)
+            if self.kind in ("ellipse", "ellipsoid"):
+                angle = math.radians(self.angle)
+                cosine, sine = math.cos(angle), math.sin(angle)
+                half = (math.hypot(self.a*cosine, self.b*sine),
+                        math.hypot(self.a*sine, self.b*cosine), half[2])
         low = tuple(v - h for v, h in zip((self.x, self.y, self.z), half))
         high = tuple(v + h for v, h in zip((self.x, self.y, self.z), half))
         if box.planar:
@@ -196,7 +218,8 @@ class Solid:
             raise ValueError(f"{self.name} deve ficar no interior do domínio.")
 
     def topo_source(self, box, index):
-        if self.kind not in ("rectangle", "box", "circle", "cylinder", "sphere"):
+        if ((self.angle and self.kind in ("rectangle", "box"))
+                or self.kind not in ("rectangle", "box", "circle", "cylinder", "sphere")):
             return f"searchableSurfaceToCell; surfaceType triSurfaceMesh; surfaceName solid_{index}.stl;"
         low, high = self.bounds(box)
         if self.kind in ("rectangle", "box"):

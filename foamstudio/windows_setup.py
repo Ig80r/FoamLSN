@@ -14,10 +14,11 @@ from pathlib import Path, PureWindowsPath
 from tempfile import TemporaryDirectory
 from tkinter import filedialog, messagebox, ttk
 
+from . import __version__
 from .backend import FOAM_VERSIONS, OpenFoam, decode_output, wsl_path
 
 
-APP_VERSION = "0.20.7"
+APP_VERSION = __version__
 UBUNTU = "Ubuntu-24.04"
 SYSTEM = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
 POWERSHELL = SYSTEM / "WindowsPowerShell/v1.0/powershell.exe"

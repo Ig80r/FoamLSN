@@ -1,0 +1,176 @@
+{
+  "schema": 1,
+  "name": "Objetos 2D rotacionados",
+  "geometry": {
+    "length": 1,
+    "height": 0.4,
+    "depth": 0.04,
+    "planar": true
+  },
+  "mesh": {
+    "nx": 60,
+    "ny": 20,
+    "nz": 1,
+    "method": "gmsh",
+    "gx": 1.0,
+    "gy": 1.0,
+    "gz": 1.0,
+    "refinement": 1,
+    "radial_cells": 16,
+    "radial_grading": 3.0,
+    "refine_band": 0.025,
+    "gmsh_algorithm": "delaunay",
+    "gmsh_size": 0.035,
+    "gmsh_wall_size": 0.008,
+    "gmsh_quads": false
+  },
+  "flow": {
+    "inlet_speed": 0.1,
+    "outlet_pressure": 0.0,
+    "viscosity": 0.001,
+    "iterations": 500,
+    "tolerance": 1e-06,
+    "regime": "steady",
+    "delta_t": 0.01,
+    "intensity": 0.05,
+    "turbulent_length": 0.01,
+    "cores": 1,
+    "use_gpu": false,
+    "adaptive": false,
+    "adapt_interval": 5,
+    "adapt_passes": 3,
+    "adapt_threshold": 0.05,
+    "adapt_gradient": 30.0,
+    "outer_correctors": 1,
+    "pressure_correctors": 2,
+    "non_orthogonal": 1,
+    "fluid": "Personalizado",
+    "density": 1000.0,
+    "temperature": 20.0,
+    "rheology": "Newtonian",
+    "rheology_coeffs": [],
+    "max_courant": 0.5,
+    "reconstruction": "all",
+    "reconstruction_frames": 10,
+    "adapt_coarsen_gradient": null,
+    "adapt_refine_percent": 10.0
+  },
+  "solids": [
+    {
+      "kind": "rectangle",
+      "name": "Placa a 30°",
+      "x": 0.35,
+      "y": 0.2,
+      "z": 0.02,
+      "a": 0.18,
+      "b": 0.06,
+      "c": 0.04,
+      "vertices": [],
+      "edge_roles": [],
+      "angle": 30
+    },
+    {
+      "kind": "ellipse",
+      "name": "Elipse a 60°",
+      "x": 0.7,
+      "y": 0.2,
+      "z": 0.02,
+      "a": 0.06,
+      "b": 0.03,
+      "c": 0.04,
+      "vertices": [],
+      "edge_roles": [],
+      "angle": 60
+    }
+  ],
+  "boundaries": {
+    "faces": [
+      "inlet",
+      "outlet",
+      "wall",
+      "wall",
+      "wall",
+      "wall"
+    ]
+  },
+  "profile": {
+    "points": [
+      [
+        0.0,
+        0.0
+      ],
+      [
+        1.0,
+        0.0
+      ],
+      [
+        1.0,
+        0.4
+      ],
+      [
+        0.0,
+        0.4
+      ]
+    ],
+    "roles": [
+      "wall",
+      "outlet",
+      "wall",
+      "inlet"
+    ],
+    "pairs": [],
+    "handles": []
+  },
+  "parts": [
+    {
+      "shape": {
+        "kind": "rectangle",
+        "name": "Domínio",
+        "x": 0.5,
+        "y": 0.2,
+        "z": 0.02,
+        "a": 1,
+        "b": 0.4,
+        "c": 0.04,
+        "vertices": [],
+        "edge_roles": [],
+        "angle": 0.0
+      },
+      "role": "fluid"
+    },
+    {
+      "shape": {
+        "kind": "rectangle",
+        "name": "Placa a 30°",
+        "x": 0.35,
+        "y": 0.2,
+        "z": 0.02,
+        "a": 0.18,
+        "b": 0.06,
+        "c": 0.04,
+        "vertices": [],
+        "edge_roles": [],
+        "angle": 30
+      },
+      "role": "obstacle"
+    },
+    {
+      "shape": {
+        "kind": "ellipse",
+        "name": "Elipse a 60°",
+        "x": 0.7,
+        "y": 0.2,
+        "z": 0.02,
+        "a": 0.06,
+        "b": 0.03,
+        "c": 0.04,
+        "vertices": [],
+        "edge_roles": [],
+        "angle": 60
+      },
+      "role": "obstacle"
+    }
+  ],
+  "volume_roles": [],
+  "external": null
+}

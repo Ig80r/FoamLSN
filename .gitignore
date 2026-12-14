@@ -12,3 +12,9 @@ workspace/
 PROGRESS.md
 .env
 .env.*
+
+foamstudio/_raster.dll
+foamstudio/_raster.so
+foamstudio/_slicer*.dll
+foamstudio/_slicer*.so
+foamstudio/.renderer-*/

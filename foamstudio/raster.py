@@ -4,10 +4,12 @@ import ctypes as ct
 from array import array
 from pathlib import Path
 
+from .native import renderer
+
 
 def _load(path):
     try:
-        draw = ct.CDLL(str(path)).draw_planar
+        draw = renderer().draw_planar
     except (OSError, AttributeError):
         return None
     uint = ct.c_uint32

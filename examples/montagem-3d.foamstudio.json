@@ -1,0 +1,122 @@
+{
+  "schema": 1,
+  "name": "Montagem 3D de demonstração",
+  "geometry": {
+    "length": 1.2,
+    "height": 0.6,
+    "depth": 0.5,
+    "planar": false
+  },
+  "mesh": {
+    "nx": 60,
+    "ny": 20,
+    "nz": 1,
+    "method": "gmsh3d",
+    "gx": 1.0,
+    "gy": 1.0,
+    "gz": 1.0,
+    "refinement": 1,
+    "radial_cells": 16,
+    "radial_grading": 3.0,
+    "refine_band": 0.025,
+    "gmsh_algorithm": "delaunay",
+    "gmsh_size": 0.08,
+    "gmsh_wall_size": 0.0,
+    "gmsh_quads": false
+  },
+  "flow": {
+    "inlet_speed": 0.1,
+    "outlet_pressure": 0.0,
+    "viscosity": 0.001,
+    "iterations": 500,
+    "tolerance": 1e-06,
+    "regime": "steady",
+    "delta_t": 0.01,
+    "intensity": 0.05,
+    "turbulent_length": 0.01,
+    "cores": 1,
+    "use_gpu": false,
+    "adaptive": false,
+    "adapt_interval": 5,
+    "adapt_passes": 3,
+    "adapt_threshold": 0.05,
+    "adapt_gradient": 30.0,
+    "outer_correctors": 1,
+    "pressure_correctors": 2,
+    "non_orthogonal": 1,
+    "fluid": "Personalizado",
+    "density": 1000.0,
+    "temperature": 20.0,
+    "rheology": "Newtonian",
+    "rheology_coeffs": [],
+    "max_courant": 0.5,
+    "reconstruction": "all",
+    "reconstruction_frames": 10,
+    "adapt_coarsen_gradient": null,
+    "adapt_refine_percent": 10.0
+  },
+  "solids": [],
+  "boundaries": {
+    "faces": [
+      "inlet",
+      "outlet",
+      "wall",
+      "wall",
+      "wall",
+      "wall"
+    ]
+  },
+  "profile": null,
+  "parts": [
+    {
+      "shape": {
+        "kind": "box",
+        "name": "Domínio de fluido",
+        "x": 0.6,
+        "y": 0.3,
+        "z": 0.25,
+        "a": 1.2,
+        "b": 0.6,
+        "c": 0.5,
+        "vertices": [],
+        "edge_roles": [],
+        "angle": 0.0
+      },
+      "role": "fluid"
+    },
+    {
+      "shape": {
+        "kind": "cylinder",
+        "name": "Cilindro",
+        "x": 0.4,
+        "y": 0.3,
+        "z": 0.25,
+        "a": 0.075,
+        "b": 0.075,
+        "c": 0.32,
+        "vertices": [],
+        "edge_roles": [],
+        "angle": 0.0
+      },
+      "role": "obstacle"
+    },
+    {
+      "shape": {
+        "kind": "sphere",
+        "name": "Esfera",
+        "x": 0.85,
+        "y": 0.3,
+        "z": 0.25,
+        "a": 0.11,
+        "b": 0.11,
+        "c": 0.11,
+        "vertices": [],
+        "edge_roles": [],
+        "angle": 0.0
+      },
+      "role": "obstacle"
+    }
+  ],
+  "volume_roles": [],
+  "external": null
+}

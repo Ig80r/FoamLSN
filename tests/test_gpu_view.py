@@ -1,0 +1,89 @@
+"""Hardware rendering, picking and event routing in the actual Tk widgets."""
+import math
+import os
+import tkinter as tk
+import unittest
+from dataclasses import replace
+from unittest.mock import patch
+
+from foamstudio.geometry import Solid
+from foamstudio.project import Box,Project
+from foamstudio.viewport import Viewport
+from foamstudio.volume_view import Surface,VolumeView
+
+
+class GPUViewTests(unittest.TestCase):
+    def setUp(self):
+        try:self.root=tk.Tk()
+        except tk.TclError as error:self.skipTest(str(error))
+        self.root.geometry("640x480+5000+5000");self.addCleanup(self.root.destroy)
+        self.picks=[]
+        self.view=VolumeView(self.root,picked=lambda i,e:self.picks.append(i))
+        self.view.pack(fill="both",expand=True);self.root.update()
+        self.view.bounds=((-1,-1,-1),(1,1,1))
+        self.view.surface=Surface(((-.5,-.5,0),(.5,-.5,0),(0,.5,0)),((0,1,2),),(5,))
+        self.view.colors=bytes((255,128,0))*6
+        self.view.angle=0;self.view.elevation=math.pi/2
+
+    def gpu(self):
+        self.view.redraw();self.root.update()
+        gpu=getattr(self.view,"gpu",None)
+        if gpu is None:self.skipTest(getattr(self.view,"gpu_error","GPU unavailable"))
+        return gpu
+
+    def test_hardware_picking_keeps_global_patch_ids_and_camera(self):
+        gpu=self.gpu();w,h=self.view.winfo_width(),self.view.winfo_height()
+        self.assertNotIn("gdi generic",gpu.info.lower())
+        self.assertEqual(self.view.at(w//2,h//2),5)
+        self.assertEqual(self.view.at(0,0),-1)
+        compiled=gpu.normal_list
+        self.view.camera.pan(120,0);self.view.redraw()
+        self.assertEqual(gpu.normal_list,compiled)
+        self.assertEqual(self.view.at(w//2+120,h//2),5)
+        self.assertEqual(self.view.at(w//2,h//2),-1)
+
+    def test_gpu_child_mouse_events_reach_boundary_selection(self):
+        gpu=self.gpu();x,y=self.view.winfo_width()//2,self.view.winfo_height()//2
+        gpu.frame.event_generate("<ButtonPress-1>",x=x,y=y)
+        gpu.frame.event_generate("<ButtonRelease-1>",x=x,y=y)
+        self.root.update()
+        self.assertEqual(self.picks,[5])
+
+    def test_cpu_mode_still_renders_without_an_opengl_child(self):
+        with patch.dict(os.environ,{"FOAMLSN_RENDERER":"cpu"}):
+            self.view.redraw()
+        self.assertIsNone(getattr(self.view,"gpu",None))
+        self.assertEqual(self.view.at(self.view.winfo_width()//2,self.view.winfo_height()//2),5)
+
+    def test_hidden_empty_view_hides_hardware_surface(self):
+        gpu=self.gpu();self.view.surface=None;self.view.redraw();self.root.update()
+        self.assertFalse(gpu.visible)
+        self.assertEqual(self.view.at(100,100),-1)
+
+
+class GPUGeometryTests(unittest.TestCase):
+    def test_dimension_handles_work_through_the_gpu_window(self):
+        try:root=tk.Tk()
+        except tk.TclError as error:self.skipTest(str(error))
+        self.addCleanup(root.destroy);root.geometry("700x520+5000+5000")
+        callbacks=[]
+        def transform(index,shape):
+            view.project=replace(view.project,solids=(shape,));view.schedule()
+        view=Viewport(root,show_grid=False,on_select=lambda _:None,on_transform=transform,
+                      on_release=lambda:callbacks.append("released"))
+        view.pack(fill="both",expand=True);root.update()
+        view.project=Project("GPU editing",Box(1,1,1,False),solids=(Solid("sphere","Ball",.5,.5,.5,.1),))
+        view.selected_solid=0;view.manipulation_enabled=True;view.redraw();root.update()
+        gpu=getattr(view,"gpu",None)
+        if gpu is None:self.skipTest(getattr(view,"gpu_error","GPU unavailable"))
+        point,vector=view.axis_handles[0]
+        gpu.frame.event_generate("<ButtonPress-1>",x=round(point[0]),y=round(point[1]))
+        gpu.frame.event_generate("<B1-Motion>",x=round(point[0]+.04*vector[0]),y=round(point[1]+.04*vector[1]),state=0x100)
+        root.update()
+        gpu.frame.event_generate("<ButtonRelease-1>",x=round(point[0]+.04*vector[0]),y=round(point[1]+.04*vector[1]))
+        self.assertEqual(view.project.solids[0].kind,"ellipsoid")
+        self.assertAlmostEqual(view.project.solids[0].a,.14,delta=.003)
+        self.assertEqual(callbacks,["released"])
+
+
+if __name__=="__main__":unittest.main()

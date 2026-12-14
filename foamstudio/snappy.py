@@ -24,6 +24,8 @@ def snappy_case_project(project):
     if len(fluids) != 1 or fluids[0].kind != "box":
         raise ValueError("Para usar snappy nesta montagem, defina uma única caixa de fluido. Use Gmsh 3D para os demais domínios CAD.")
     domain = fluids[0]
+    if domain.angle:
+        raise ValueError("Domínio girado requer Gmsh 3D; o snappy desta montagem usa caixa alinhada aos eixos.")
     origin, _ = domain.bounds(project.geometry)
     box = replace(project.geometry, length=domain.a, height=domain.b, depth=domain.c)
     solids = tuple(replace(p.shape, x=p.shape.x-origin[0], y=p.shape.y-origin[1], z=p.shape.z-origin[2])

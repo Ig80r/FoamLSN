@@ -69,8 +69,8 @@ def geometry_script(project):
     for i, solid in enumerate(project.solids, 1):
         if solid.kind in ("circle", "ellipse"):
             b = solid.a if solid.kind == "circle" else solid.b
-            vertices = [point(x, y) for x, y in ((solid.x + solid.a, solid.y), (solid.x, solid.y + b),
-                                               (solid.x - solid.a, solid.y), (solid.x, solid.y - b))]
+            vertices = [point(*solid.rotate_xy(p)) for p in ((solid.x + solid.a, solid.y), (solid.x, solid.y + b),
+                                                           (solid.x - solid.a, solid.y), (solid.x, solid.y - b))]
             center = point(solid.x, solid.y)
             is_circle = math.isclose(solid.a, b, rel_tol=1e-13)
             tags = loop(vertices, "Circle" if is_circle else "Ellipse", center,
@@ -90,6 +90,9 @@ def geometry_script(project):
         'Physical Surface("fluid") = {1};',
         f"Mesh.Algorithm = {GMSH_ALGORITHMS[mesh.gmsh_algorithm][1]};",
         "Mesh.AlgorithmSwitchOnFailure = 0;",
+        # Installed Gmsh preferences must not silently subdivide/recombine this case.
+        "Mesh.SubdivisionAlgorithm = 0;", "Mesh.RecombineAll = 0;",
+        "Mesh.RecombinationAlgorithm = 1;",
         "Mesh.ElementOrder = 1;", "Mesh.MshFileVersion = 2.2;", "Mesh.Binary = 0;",
         "Mesh.MeshSizeFromPoints = 0;", "Mesh.MeshSizeFromCurvature = 0;", "Mesh.MeshSizeExtendFromBoundary = 0;",
         f"Mesh.MeshSizeMax = {bulk:.17g};",

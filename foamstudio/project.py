@@ -11,6 +11,7 @@ from .geometry import FACE_NAMES, PATCH_TYPES, BoundaryRoles, Part, Profile, Sol
 from .fluids import validate_rheology
 from .planar import edges, inside, intersections
 from .surfaces import section
+from .periodic import validate_pairs
 
 GMSH_ALGORITHMS = {"auto": ("Automático", 2), "delaunay": ("Delaunay", 5),
                    "frontal": ("Frontal-Delaunay", 6), "adapt": ("MeshAdapt", 1),
@@ -226,8 +227,10 @@ class Project:
     parts: tuple[Part, ...] = ()
     volume_roles: tuple = ()
     external: dict | None = None
+    patch_pairs: tuple = ()
 
     def __post_init__(self):
+        object.__setattr__(self, "patch_pairs", validate_pairs(self.patch_pairs))
         if not isinstance(self.name, str) or not self.name.strip():
             raise ValueError("Informe um nome para o projeto.")
         if self.mesh.method == "external":
@@ -238,7 +241,7 @@ class Project:
                     or type(self.external.get("scale")) not in (int, float)
                     or not math.isfinite(self.external["scale"]) or self.external["scale"] <= 0
                     or not isinstance(self.external.get("roles", {}), dict)
-                    or any(role not in ("inlet", "outlet", "wall", "slip")
+                    or any(role not in ("inlet", "outlet", "wall", "slip", "cyclic")
                            for role in self.external.get("roles", {}).values())):
                 raise ValueError("Arquivo Gmsh importado ou atribuições de grupos inválidos.")
         elif self.external is not None:
@@ -250,9 +253,15 @@ class Project:
             solid.check_domain(self.geometry)
         roles = tuple(tuple(item) for item in self.volume_roles)
         if (len(roles) != len(dict(roles)) or any(type(tag) is not int or tag < 1 or role not in
-                ("inlet", "outlet", "wall", "slip") for tag, role in roles)):
+                ("inlet", "outlet", "wall", "slip", "cyclic") for tag, role in roles)):
             raise ValueError("Condições inválidas na montagem 3D.")
         object.__setattr__(self, "volume_roles", roles)
+        paired = {name for a,b,_ in self.patch_pairs for name in (a,b)}
+        patch_roles = self.external.get("roles", {}) if self.external else {f"cad_{tag}":role for tag,role in roles}
+        if self.patch_pairs and self.mesh.method not in ("gmsh3d", "external"):
+            raise ValueError("Pares de patches são usados por CAD 3D e malhas Gmsh importadas.")
+        if paired != {name for name,role in patch_roles.items() if role == "cyclic"}:
+            raise ValueError("Configure as duas parceiras para cada fronteira periódica do Gmsh.")
         if self.profile:
             if not self.geometry.planar or self.mesh.method != "gmsh":
                 raise ValueError("O contorno desenhado requer Gmsh 2D.")
@@ -285,7 +294,7 @@ class Project:
                        BoundaryRoles(**data.get("boundaries", {})),
                        Profile(**data["profile"]) if data.get("profile") else None,
                        tuple(Part(Solid(**item["shape"]), item["role"]) for item in data.get("parts", ())),
-                       tuple(data.get("volume_roles", ())), data.get("external"))
+                       tuple(data.get("volume_roles", ())), data.get("external"), tuple(data.get("patch_pairs", ())))
         except (KeyError, TypeError, UnicodeError, json.JSONDecodeError) as error:
             raise ValueError(f"Arquivo de projeto inválido: {path.name}") from error
 
@@ -296,7 +305,7 @@ class Project:
         types = tuple(PATCH_TYPES[role] for role in self.boundaries.active(self.geometry.planar))
         old_types = tuple(PATCH_TYPES[role] for role in other.boundaries.active(other.geometry.planar))
         return (self.geometry == other.geometry and self.mesh == other.mesh and self.solids == other.solids
-                and types == old_types and self.profile == other.profile and self.external == other.external
+                and self.patch_pairs == other.patch_pairs and types == old_types and self.profile == other.profile and self.external == other.external
                 and (self.mesh.method not in ("gmsh3d", "snappy") or
                      (self.parts, self.volume_roles) == (other.parts, other.volume_roles)))
 
@@ -315,6 +324,8 @@ class Project:
         return specs
 
     def periodic_translations(self):
+        if self.patch_pairs:
+            return list(self.patch_pairs)
         if self.external:
             return []
         if self.profile:
