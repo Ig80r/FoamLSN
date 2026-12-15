@@ -237,7 +237,7 @@ def verify_transient_end(case, end_time, output_interval):
 
 def field_data(case, time, grid, quantity):
     count = grid.count
-    if quantity in ("p", "k", "epsilon", "omega", "nut"):
+    if quantity in ("p", "k", "epsilon", "omega", "nut", "voidfraction"):
         return internal_values(case / time / quantity, "scalar", count)
     vectors = internal_values(case / time / "U", "vector", count, vectors=True)
     if quantity == "|U|":

@@ -40,11 +40,16 @@ def boundary_monitors(specs, transient):
     return "\nfunctions\n{\n" + "\n".join(entries) + "\n}\n"
 
 
-def prepare_simulation(case: Path, mesh_case: Path, project: Project) -> None:
+def simulation_boundary_specs(mesh_case, project):
+    if project.mesh.method in ("gmsh3d", "external"):
+        return json.loads((mesh_case / "volume_patches.json").read_text(encoding="utf-8"))
+    return project.boundary_specs()
+
+
+def prepare_simulation(case: Path, mesh_case: Path, project: Project, *, coupled=False):
     project = snappy_case_project(project)
     flow = project.flow
-    specs = (json.loads((mesh_case / "volume_patches.json").read_text(encoding="utf-8"))
-             if project.mesh.method in ("gmsh3d", "external") else project.boundary_specs())
+    specs = simulation_boundary_specs(mesh_case, project)
     roles = {role for _, role, _ in specs}
     if not {"inlet", "outlet"} <= roles:
         raise ValueError("A simulação precisa de pelo menos uma entrada e uma saída. Confira a aba Física.")
@@ -100,7 +105,8 @@ boundaryField
     output_interval = f"{delta_t:.17g}" if flow.courant_controlled else 1 if transient else flow.iterations
     time_control = (f"adjustTimeStep  yes;\nmaxCo           {flow.max_courant:.15g};\n"
                     f"maxDeltaT       {delta_t:.17g};\n" if flow.courant_controlled else "")
-    control = dictionary_header("controlDict") + f"""application     {flow.solver};
+    application = "cfdemSolverPiso" if coupled else flow.solver
+    control = dictionary_header("controlDict") + f"""application     {application};
 startFrom       startTime;
 startTime       0;
 stopAt          endTime;
@@ -113,12 +119,14 @@ writePrecision  12;
 timePrecision   16;
 writeCompression off;
 runTimeModifiable false;
-""" + time_control + boundary_monitors(specs, transient)
+""" + ("" if coupled else time_control + boundary_monitors(specs, transient))
     convective = "Gauss upwind" if transient else "bounded Gauss upwind"
     divergence = f"default Gauss linear;\n    div(phi,U) {convective};"
     if turbulent:
         divergence += f"\n    div(phi,k) {convective};\n    div(phi,{dissipation}) {convective};"
     schemes = fv_schemes(divergence, "Euler" if transient else "steadyState")
+    if coupled:
+        schemes += "\nfluxRequired\n{\n    default no;\n    p;\n}\n"
     if turbulent:
         schemes += "\nwallDist\n{\n    method meshWave;\n}\n"
     linear_tolerance = flow.tolerance if transient else min(1e-8, flow.tolerance / 10)
@@ -127,7 +135,14 @@ runTimeModifiable false;
     turbulent_solvers = (f'    "(k|{dissipation})" {{ $U; }}\n'
                          f'    "(k|{dissipation})Final" {{ $UFinal; }}' if turbulent else "")
     correctors = flow.non_orthogonal
-    coupling = f"""PIMPLE
+    coupling = f"""PISO
+{{
+    nCorrectors {flow.pressure_correctors};
+    nNonOrthogonalCorrectors {correctors};
+    pRefCell 0;
+    pRefValue 0;
+}}
+""" if coupled else f"""PIMPLE
 {{
     nOuterCorrectors {flow.outer_correctors};
     nCorrectors {flow.pressure_correctors};
@@ -167,6 +182,7 @@ relaxationFactors
     pFinal {{ $p; relTol 0; }}
     UFinal {{ $U; relTol 0; }}
 {turbulent_solvers}
+{'''    "(voidfraction|Ksl|UsNext|voidfractionNext|sSmoothField|vSmoothField|fSmooth)" { $U; }''' if coupled else ''}
 }}
 """ + coupling
     files = {
@@ -190,6 +206,7 @@ relaxationFactors
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(contents, encoding="ascii", newline="\n")
     (case / "case.foam").touch()
+    return tuple(patches)
 
 
 def run_simulation(project_path: Path, project: Project, backend, emit, cancel) -> tuple[Path, dict]:

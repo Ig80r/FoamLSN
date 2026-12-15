@@ -1,10 +1,34 @@
 # FoamLSN
 
+## Ensaio inicial CFD–DEM
+
+O ensaio usa o tutorial oficial `settlingTestMPI` do CFDEMcoupling-PUBLIC. A versão
+de referência é o commit `abedb0712debed5c055be5aa7262fef62fcf3a62` do
+[CFDEMcoupling-PUBLIC](https://github.com/CFDEMproject/CFDEMcoupling-PUBLIC).
+O caso tem uma partícula, 320 células e dois processos MPI. O padrão usa cinco
+trocas em 0,005 s simulados, equivalentes a 500 passos DEM, e grava apenas o CFD final.
+
+Use um script de ambiente Linux que ative o OpenFOAM Foundation 6 e o
+CFDEMcoupling-PUBLIC já compilado com LIGGGHTS. Passe o caminho Linux absoluto
+desse script em `--env` e a distribuição em `--distro` no Windows.
+
+```powershell
+python -m foamstudio --distro Ubuntu cfdem-probe --env /caminho/cfdem-env.sh
+python -m foamstudio cfdem-prepare .\CFDEMcoupling-PUBLIC\tutorials\cfdemSolverPiso\settlingTestMPI .\workspace\cfdem-curto
+python -m foamstudio --distro Ubuntu cfdem-smoke .\workspace\cfdem-curto --env /caminho/cfdem-env.sh
+```
+
+O preparo funciona sem OpenFOAM e preserva o tutorial original. A execução
+tem limite de 60 segundos, ajustável em `--timeout`. Use uma nova pasta para repetir
+um ensaio que já iniciou a geração da malha. Os arquivos `cfdem.log` e
+`checkMesh.log` registram a execução. `cfdem-result.json` só é produzido se os
+campos CFD e a velocidade da partícula estiverem disponíveis no tempo final.
+
 ![FoamLSN](foamstudio/assets/logo.svg)
 
 Interface desktop para preparar, simular e analisar casos CFD com OpenFOAM.
 
-Versão atual do código: **0.21.0**. Veja o [histórico de mudanças](CHANGELOG.md).
+Versão atual do código: **0.22.0**. Veja o [histórico de mudanças](CHANGELOG.md).
 O projeto foi importado da versão 0.20.7, distribuída como FoamStudio.
 
 
@@ -93,15 +117,16 @@ também uma alça Z. O quadrado no canto continua redimensionando proporcionalme
 Ao alongar só um eixo, círculos viram elipses e esferas viram elipsoides.
 Cilindros e cones mantêm seção circular: suas alças X/Y ajustam o raio.
 
-No Windows, as vistas 2D e 3D usam **OpenGL na GPU** automaticamente quando há um
-driver acelerado disponível. A geometria fica armazenada no contexto gráfico;
+No Windows, as vistas 2D e 3D ativam **OpenGL na GPU** automaticamente quando conseguem
+criar um contexto acelerado. Se o contexto estiver indisponível, usam a visualização por CPU.
+Com OpenGL, a geometria fica armazenada no contexto gráfico;
 girar, mover e ampliar a câmera não reconstrói a malha nem copia um bitmap da
 CPU a cada quadro. A seleção de faces por cor/ID e as alças de edição continuam
 funcionando no mesmo painel. **Ajuda → Diagnóstico da visualização** mostra
 o fabricante, a placa e a versão OpenGL efetivamente usados.
 
-No 2D, a prévia, a montagem, as fronteiras físicas, as arestas das malhas geradas
-e os campos de resultados usam esse mesmo caminho. A triangulação para desenhar
+Quando ativada, a visualização OpenGL em 2D atende à prévia, à montagem, às fronteiras
+físicas, às arestas das malhas geradas e aos campos de resultados. A triangulação para desenhar
 os campos preserva células côncavas e os IDs de células usados para consultar
 valores. A aceleração não altera o gerador de malha: Gmsh, O-grid, refino local,
 Snappy 2D, uniforme e graduada continuam disponíveis conforme o projeto.
@@ -109,14 +134,13 @@ Snappy 2D, uniforme e graduada continuam disponíveis conforme o projeto.
 No 3D, as linhas do domínio e dos cortes respeitam a profundidade dos obstáculos;
 as alças de edição continuam visíveis como controles sobrepostos. A superfície
 da malha começa sombreada; marque **Arestas** para mostrar a grade. Os cortes
-X/Y/Z guardam até quatro posições recentes e enviam suas arestas em lote à GPU,
+X/Y/Z guardam até quatro posições recentes e, com OpenGL, enviam suas arestas em lote à GPU,
 sem criar milhares de linhas Tkinter a cada movimento da câmera. Os cortes de
 malhas tetraédricas têm cálculo nativo em C quando o componente está disponível;
 malhas poliédricas continuam usando o cálculo geral, incluindo regiões côncavas.
 A posição do corte é aplicada ao soltar a barra; a coordenada acompanha o arraste.
 
-O caminho de CPU continua disponível quando não há contexto OpenGL acelerado.
-Ele usa o renderizador C do projeto, compilado localmente quando necessário se
+A visualização por CPU usa o renderizador C do projeto, compilado localmente quando necessário se
 há GCC/Clang no PATH. A alternativa em Tkinter limita os triângulos desenhados
 e identifica a prévia simplificada. Para diagnóstico, defina a variável de
 ambiente `FOAMLSN_RENDERER=cpu` antes de iniciar o programa. Essa escolha controla
@@ -211,9 +235,9 @@ Ajuste os caminhos de `git add` aos arquivos que editou. Abra o programa a parti
 
 ### Instalador para Windows
 
-Abra **FoamStudio-0.20.7-Setup-Windows-x64.exe** e escolha a pasta de instalação. Selecione a distribuição WSL que já usa e mantenha `auto` no campo **OpenFOAM (arquivo bashrc)** para uma instalação padrão. Para uma instalação personalizada, informe o caminho Linux até o `etc/bashrc`, ou navegue até ele pelo compartilhamento `\\wsl.localhost`.
+Abra **FoamLSN-0.22.0-Setup-Windows-x64.exe** e selecione a distribuição WSL que já usa. Para atualizar, selecione a pasta da instalação existente. Mantenha `auto` no campo **OpenFOAM (arquivo bashrc)** para detectar o ambiente de CFD. Para uma instalação personalizada, informe o caminho Linux até o `etc/bashrc`.
 
-Com a instalação automática selecionada, o instalador reutiliza o ambiente existente ou prepara o Ubuntu 24.04 no WSL e instala a versão selecionada do OpenFOAM. Se o Windows pedir reinicialização, reabra o instalador após reiniciar. O terminal do Ubuntu pode solicitar a criação do usuário Linux ou a senha do `sudo`. A instalação cria um atalho no menu Iniciar. A desinstalação pelo Windows preserva os projetos e o WSL.
+Deixe **Instalar OpenFOAM e CFD–DEM** selecionado. O instalador reutiliza a distribuição e o perfil CFD–DEM existente, quando encontrados. Em uma instalação nova, ele baixa e compila OpenFOAM Foundation 6, CFDEMcoupling e LIGGGHTS em `~/.local/share/foamlsn/cfdem-6` e registra o perfil no aplicativo. A compilação exige internet e pode demorar. O terminal do Ubuntu pode solicitar a senha do `sudo`. O log da compilação fica em `~/.local/share/foamlsn/cfdem-6/install.log`. A desinstalação pelo Windows preserva os projetos e o WSL.
 
 Para compilar o instalador, gere primeiro o pacote portátil e rode `python packaging/build_setup.py workspace/FoamStudio-Windows-x64 workspace/FoamStudio-Setup-Windows-x64.exe`.
 

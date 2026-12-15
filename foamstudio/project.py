@@ -216,6 +216,52 @@ class Flow:
 
 
 @dataclass(frozen=True)
+class DemSettings:
+    diameter_um: float = 100.0
+    density: float = 3000.0
+    substeps: int = 100
+    particles: int = 1
+    young_pa: float = 5e6
+    poisson: float = 0.45
+    positions_m: tuple = ()
+    exit_patches: tuple[str, ...] | None = None
+    use_positions: bool = True
+    coupling: str = "auto"
+
+    def __post_init__(self):
+        if not all(math.isfinite(value) and value > 0 for value in (self.diameter_um, self.density)):
+            raise ValueError("Diâmetro e densidade da partícula devem ser positivos e finitos.")
+        if type(self.substeps) is not int or self.substeps < 1:
+            raise ValueError("Informe um número inteiro positivo de passos DEM por troca.")
+        if type(self.particles) is not int or self.particles < 1:
+            raise ValueError("Informe uma quantidade inteira positiva de partículas.")
+        if not math.isfinite(self.young_pa) or self.young_pa <= 0 or not 0 <= self.poisson < 0.5:
+            raise ValueError("Informe módulo de Young positivo e Poisson entre 0 e 0,5 (exclusivo).")
+        points = tuple(tuple(point) for point in self.positions_m)
+        if any(len(point) not in (2, 3) or any(type(v) not in (int, float) or not math.isfinite(v) for v in point)
+               for point in points):
+            raise ValueError("Cada posição precisa de X Y ou X Y Z em metros, com coordenadas finitas.")
+        object.__setattr__(self, "positions_m", points)
+        if type(self.use_positions) is not bool:
+            raise ValueError("Selecione o modo de inserção das partículas.")
+        if self.coupling not in ("auto", "one_way", "two_way", "resolved"):
+            raise ValueError("Selecione um regime de acoplamento CFD–DEM válido.")
+        if not points:
+            object.__setattr__(self, "use_positions", True)
+        if self.positions_for_insertion:
+            object.__setattr__(self, "particles", len(points))
+        if self.exit_patches is not None:
+            names = tuple(self.exit_patches)
+            if any(not isinstance(name, str) or not name.strip() for name in names):
+                raise ValueError("Use nomes válidos de fronteiras para as saídas DEM.")
+            object.__setattr__(self, "exit_patches", tuple(sorted(set(names))))
+
+    @property
+    def positions_for_insertion(self):
+        return self.positions_m if self.use_positions else ()
+
+
+@dataclass(frozen=True)
 class Project:
     name: str
     geometry: Box = field(default_factory=Box)
@@ -228,6 +274,7 @@ class Project:
     volume_roles: tuple = ()
     external: dict | None = None
     patch_pairs: tuple = ()
+    dem: DemSettings | None = None
 
     def __post_init__(self):
         object.__setattr__(self, "patch_pairs", validate_pairs(self.patch_pairs))
@@ -294,12 +341,16 @@ class Project:
                        BoundaryRoles(**data.get("boundaries", {})),
                        Profile(**data["profile"]) if data.get("profile") else None,
                        tuple(Part(Solid(**item["shape"]), item["role"]) for item in data.get("parts", ())),
-                       tuple(data.get("volume_roles", ())), data.get("external"), tuple(data.get("patch_pairs", ())))
+                       tuple(data.get("volume_roles", ())), data.get("external"), tuple(data.get("patch_pairs", ())),
+                       DemSettings(**data["dem"]) if data.get("dem") is not None else None)
         except (KeyError, TypeError, UnicodeError, json.JSONDecodeError) as error:
             raise ValueError(f"Arquivo de projeto inválido: {path.name}") from error
 
     def save(self, path: Path):
-        write_json(path, {"schema": 1, **asdict(self)})
+        data = asdict(self)
+        if self.dem is None:
+            del data["dem"]
+        write_json(path, {"schema": 1, **data})
 
     def same_mesh(self, other) -> bool:
         types = tuple(PATCH_TYPES[role] for role in self.boundaries.active(self.geometry.planar))

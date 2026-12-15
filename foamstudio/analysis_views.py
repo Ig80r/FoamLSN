@@ -13,7 +13,7 @@ from .gpu_view import try_gpu
 from .planar_view import field_surface
 from .solution_results import FIELD_ORDER, internal_values
 from .streamlines import cell_locator, grid_seeds, trace, velocity_sampler, visible_runs
-from .volume_view import VolumeMesh, VolumeView
+from .volume_view import VolumeMesh, VolumeView, draw_particle
 
 
 THEMES = {
@@ -44,6 +44,7 @@ QUANTITIES = {
     "Velocidade Uy": ("Uy", "m/s"),
     "Velocidade Uz": ("Uz", "m/s"),
     "Pressão cinemática p": ("p", "m²/s²"),
+    "Fração volumétrica de fluido": ("voidfraction", "adimensional"),
     "Energia turbulenta k": ("k", "m²/s²"),
     "Dissipação ε": ("epsilon", "m²/s³"),
     "Frequência ω": ("omega", "1/s"),
@@ -163,6 +164,10 @@ class FieldViewer(ttk.Frame):
         self.dark = True
         self.case = None
         self.latest = None
+        self.native_volume = False
+        self.native_planar = False
+        self.skip_initial = False
+        self.markers = {}
         self.transient = False
         self.grid = None
         self.cache = None
@@ -286,15 +291,25 @@ class FieldViewer(ttk.Frame):
         self.times.bind("<<ComboboxSelected>>", lambda _: self.step(0))
         self.bind("<Unmap>", lambda _: self.pause())
 
-    def set_case(self, case, latest=None):
-        if (case, latest) == (self.case, self.latest):
+    def set_case(self, case, latest=None, *, native_volume=False, native_planar=False, markers=None,
+                 marker_radius=0.0, skip_initial=False):
+        markers = markers or {}
+        if (case, latest, native_volume, native_planar, markers, marker_radius, skip_initial) == (
+                self.case, self.latest, self.native_volume, self.native_planar, self.markers,
+                self.volume.marker_radius, self.skip_initial):
             return
         self.pause()
         self.case, self.latest = case, latest
+        self.native_volume, self.markers = native_volume, markers
+        self.native_planar = native_planar
+        self.skip_initial = skip_initial
         self._probe_text=None
         self.grid = self.cache = self.values = None
         self.volume_surface = self.volume.surface = None
         self.volume.polylines = ()
+        self.volume.markers = ()
+        self.volume.markers_only = False
+        self.volume.marker_radius = marker_radius
         self._set_volume_mode(False)
         self.raster = self.raster_grid = self.color_cache = None
         self.stream_key = self.stream_grid = self.stream_locator = None
@@ -436,10 +451,11 @@ class FieldViewer(ttk.Frame):
         if self.case is None or self.frames or self.error:
             return
         try:
-            project = Project.load(self.case / "input.json")
-            self.transient = project.flow.transient
+            native = self.native_volume or self.native_planar
+            project = None if native else Project.load(self.case / "input.json")
+            self.transient = native or project.flow.transient
             times = field_times(self.case)
-            if project.flow.selected_reconstruction:
+            if self.skip_initial or (project and project.flow.selected_reconstruction):
                 times = [time for time in times if float(time) > 0]
             if not times:
                 raise ValueError("Nenhum instante contém campos U e p.")
@@ -448,15 +464,21 @@ class FieldViewer(ttk.Frame):
             self.quantities.configure(values=available)
             if self.quantity.get() not in available:
                 self.quantity.set(available[0])
-            if not project.geometry.planar:
+            if self.native_planar:
+                self.grid = FittedMesh.load(self.case / "constant/polyMesh")
+                depth = 1
+            elif self.native_volume or not project.geometry.planar:
                 self.grid = VolumeMesh(self.case / "constant/polyMesh")
                 self.volume_surface = self.grid.surface()
                 self.volume.bounds = self.grid.low, self.grid.high
                 self.volume_mesh_key = None
                 self.section_kind.set("Superfície")
-                self.section_modes.configure(values=("Superfície", "Corte X", "Corte Y", "Corte Z")
-                                             if project.mesh.method == "snappy" else
-                                             ("Superfície", "Corte X", "Corte Y", "Corte Z", "Linhas 3D"))
+                modes = ("Superfície", "Corte X", "Corte Y", "Corte Z")
+                if not project or project.mesh.method != "snappy":
+                    modes += ("Linhas 3D",)
+                if self.markers:
+                    modes += ("Partículas",)
+                self.section_modes.configure(values=modes)
                 self.volume_trace_key = None
                 self.cut.state(["disabled"])
                 self._set_volume_mode(True)
@@ -486,7 +508,7 @@ class FieldViewer(ttk.Frame):
             self.layers.configure(to=depth, state="readonly" if depth > 1 else "disabled")
             self.layer.set(str((depth + 1) // 2))
             first = self.latest if self.latest in times else times[-1]
-            self._frame(0 if self.transient else times.index(first))
+            self._frame(0 if self.transient and not native else times.index(first))
         except (OSError, ValueError) as error:
             self.error = str(error)
             self.redraw()
@@ -763,6 +785,13 @@ class FieldViewer(ttk.Frame):
                 if self.seed_pick:
                     canvas.create_text(18, height - 29, anchor="sw", fill=text,
                                        text=f"Clique para posicionar · faltam {self.seed_pick}", tags="field")
+            positions = self.markers.get(self.time.get(), ())
+            radius = max(3.5, self.volume.marker_radius * scale)
+            for x, y, _ in positions:
+                px = left + (x - x0) * image_width / (x1 - x0)
+                py = bottom - (y - y0) * image_height / (y1 - y0)
+                if start_x <= px < end_x and start_y <= py < end_y:
+                    draw_particle(canvas, px, py, radius)
             canvas.create_rectangle(*visible, outline=grid_color)
             canvas.create_text(start_x, end_y + 11, text=f"{x0 + (start_x - left) * (x1 - x0) / image_width:.4g}",
                                anchor="n", fill=text)
@@ -832,13 +861,15 @@ class FieldViewer(ttk.Frame):
 
     def _volume_section_mode(self, _event=None):
         section = self.section_kind.get()
-        self.cut.state(["disabled"] if section == "Superfície" else ["!disabled"])
+        self.cut.state(["disabled"] if section in ("Superfície", "Partículas") else ["!disabled"])
         if section.startswith("Corte"):
             self.volume.orient({"X": "YZ", "Y": "XZ", "Z": "XY"}[section[-1]])
         self.redraw()
 
     def _render_volume(self):
         self.volume.dark = self.dark
+        self.volume.markers = self.markers.get(self.time.get(), ()) if self.values else ()
+        self.volume.markers_only = self.section_kind.get() == "Partículas" and bool(self.values)
         if not self.values:
             self.volume.surface = self.volume.legend = None
             self.volume.polylines = ()
@@ -847,6 +878,14 @@ class FieldViewer(ttk.Frame):
             return
         mode = self.section_kind.get()
         key = mode, round(self.cut.get(), 4)
+        if self.volume.markers_only:
+            self.volume.surface = self.volume.legend = None
+            self.volume.polylines = ()
+            self.volume_mesh_key = None
+            self.volume_trace_key = None
+            self.volume.caption = f"{len(self.volume.markers)} partículas · t = {self.time.get()} s · símbolos ampliados"
+            self.volume.schedule()
+            return
         if mode == "Linhas 3D":
             trace_key = self.time.get(), key[1]
             if self.volume_trace_key != trace_key:
@@ -876,6 +915,8 @@ class FieldViewer(ttk.Frame):
         self.volume.shaded = mode == "Superfície" and self.volume_light.get()
         self.volume.legend = palette, lo, hi, QUANTITIES[self.quantity.get()][1]
         self.volume.caption = f"{self.quantity.get()} · {self.time.get()} · {mode}"
+        if self.volume.markers:
+            self.volume.caption += f"\n{len(self.volume.markers)} partículas · símbolos ampliados quando necessário"
         self.volume.schedule()
 
     def _probe_volume(self, index):

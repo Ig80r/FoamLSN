@@ -20,8 +20,8 @@ def build(portable, target):
                 if file.is_file() and not skip.intersection(relative.parts) and relative.as_posix() != "foamstudio/windows_setup.py":
                     archive.write(file, relative.as_posix())
             archive.write(setup_module, "foamstudio/windows_setup.py")
-            script = (packaging / "install_openfoam.sh").read_text(encoding="utf-8")
-            archive.writestr("install_openfoam.sh", script)
+            for name in ("install_openfoam.sh", "install_cfdem.sh", "cfdem-profile.sh"):
+                archive.writestr(name, (packaging / name).read_text(encoding="utf-8"))
             uninstall = (packaging / "uninstall.ps1").read_text(encoding="utf-8")
             archive.writestr("uninstall.ps1", uninstall.encode("utf-8-sig"))
         (staging / "setup.rc").write_text('101 RCDATA "payload.zip"\n', encoding="ascii")

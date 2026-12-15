@@ -20,10 +20,14 @@ from .analysis_views import FieldViewer, ResidualPlot, SOLVER_GRAPHS
 from .assembly_ui import AssemblyEditor
 from .backend import Cancelled
 from .boundary_view import COLORS as BOUNDARY_COLORS, BoundaryView
+from .cfdem import dem_samples, paraview_case, particle_positions, particle_trajectory
+from .cfdem_project import latest_coupled_result, run_coupled_project, validate_coupled_project
+from .cfdem_sizing import COUPLING_LABELS, coupling_regime, dem_sizing
+from .cfdem_ui import CfdemPanel
 from .domain_edit import apply_profile, combine_domain, domain_profile, with_boundaries
 from .exchange import export_geometry, export_mesh_stl
-from .exports import EXPORT_FORMATS, export_result, restore_bundle, save_bundle
-from .field_data import processor_results
+from .exports import EXPORT_FORMATS, export_coupled_result, export_result, restore_bundle, save_bundle
+from .field_data import field_times, processor_results
 from .fluid_tools import panel_for, select_fluid, select_rheology, suggest_mesh
 from .fluids import RHEOLOGY
 from .gmsh_import import is_msh22, load_project
@@ -31,14 +35,14 @@ from .geometry import (
     LINEAR_KINDS, PLANAR_KINDS, PRIMITIVES, ROLE_LABELS, VOLUME_KINDS, BoundaryRoles, Profile, Solid,
 )
 from .history import GEOMETRY_FIELDS, GeometryUndo, undoable
-from .geometry_script import TEMPLATE, run_geometry_script
+from .geometry_script import PARTICLE_TEMPLATE, TEMPLATE, run_geometry_script, run_particle_script
 from .mesh import latest_report, run_mesh
 from .mesh_inspection import obstacle_boundaries, outer_patches
 from .periodic import translated_pair
 from .paths import PathDraft, flatten
 from .project import (ADAPTIVE_METHODS, BODY_FITTED_ADAPTIVE_METHODS, FLOW_MODELS, GMSH_ALGORITHMS, MESH_METHODS,
-                      RECONSTRUCTION_MODES, Box, Flow, Project, Resolution, mesh_methods, write_json)
-from .simulation import latest_simulation, run_simulation
+                      RECONSTRUCTION_MODES, Box, DemSettings, Flow, Project, Resolution, mesh_methods, write_json)
+from .simulation import latest_simulation, run_simulation, simulation_boundary_specs
 from .snappy import snappy_case_project
 from .solution_results import SolverHistory, load_solver_history
 from .viewport import Viewport
@@ -47,8 +51,47 @@ from .planar import boolean
 from .surfaces import section
 
 
+def set_windows_window_icon(root, path):
+    import ctypes
+
+    user = ctypes.windll.user32
+    load_icon = user.LoadImageW
+    load_icon.argtypes = (ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint,
+                          ctypes.c_int, ctypes.c_int, ctypes.c_uint)
+    load_icon.restype = ctypes.c_void_p
+    send = user.SendMessageW
+    send.argtypes = (ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t)
+    send.restype = ctypes.c_ssize_t
+    destroy = user.DestroyIcon
+    destroy.argtypes = (ctypes.c_void_p,)
+    destroy.restype = ctypes.c_int
+    icons = {}
+
+    def apply(event):
+        if event.widget is not root:
+            return
+        window = int(str(root.wm_frame()), 0)
+        for kind, width, height in ((0, 49, 50), (1, 11, 12)):
+            if kind not in icons:
+                icon = load_icon(None, str(path), 1, user.GetSystemMetrics(width),
+                                 user.GetSystemMetrics(height), 0x10)  # IMAGE_ICON, LR_LOADFROMFILE
+                if icon:
+                    icons[kind] = icon
+            if kind in icons:
+                send(window, 0x0080, kind, icons[kind])  # WM_SETICON
+
+    def release(event):
+        if event.widget is root:
+            for icon in icons.values():
+                destroy(icon)
+            icons.clear()
+
+    root.bind("<Map>", apply, add="+")
+    root.bind("<Destroy>", release, add="+")
+
+
 class Studio(GeometryUndo):
-    def __init__(self, root, backend, workspace=None):
+    def __init__(self, root, backend, workspace=None, *, cfdem_profile=""):
         self.root = root
         self._init_undo()
         self._drag_before=None
@@ -65,8 +108,13 @@ class Studio(GeometryUndo):
                     self.settings = settings
             except (OSError, ValueError):
                 pass
+        if cfdem_profile and not self.settings.get("cfdem_profile"):
+            self.settings["cfdem_profile"] = cfdem_profile
         self.dark = self.settings.get("theme", "dark") == "dark"
         self.path = None
+        self.dem_settings = None
+        self.coupled_result = None
+        self.dem_trajectory = {}
         self.case = None
         self.worker = None
         self.cancel = threading.Event()
@@ -87,8 +135,11 @@ class Studio(GeometryUndo):
         self.run_tolerance = None
         self.run_courant = None
         self.root.title(f"FoamLSN {__version__}")
-        self.brand_icon = tk.PhotoImage(master=root, file=Path(__file__).with_name("assets") / "mark.png")
+        assets = Path(__file__).with_name("assets")
+        self.brand_icon = tk.PhotoImage(master=root, file=assets / "mark.png")
         self.root.iconphoto(True, self.brand_icon)
+        if sys.platform == "win32":
+            set_windows_window_icon(self.root, assets / "icon.ico")
         self.root.geometry("1320x860")
         self.root.minsize(1000, 735)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
@@ -133,7 +184,7 @@ class Studio(GeometryUndo):
             self._undo_changed()
 
     def undo_geometry(self,_event=None):
-        if self.worker or not self.path:return "break"
+        if self.mode not in ("cfd", "cfdem") or self.worker or not self.path:return "break"
         if self.draw_mode:
             self.viewport._draft_command("undo")
             return "break"
@@ -151,12 +202,16 @@ class Studio(GeometryUndo):
         self.brand_mark = self.brand_icon.subsample(2, 2)
         ttk.Label(header, image=self.brand_mark, style="Status.TLabel").pack(side="left", padx=(0, 5))
         ttk.Label(header, text="FoamLSN", style="Brand.TLabel").pack(side="left", padx=(0, 19))
-        self._build_menus(header)
+        self.home_button = ttk.Button(header, text="Início", command=lambda: self._switch_mode("home"))
+        self.home_button.pack(side="left", padx=(0, 9))
+        self.cfd_menu_bar = ttk.Frame(header, style="Header.TFrame")
+        self._build_menus(self.cfd_menu_bar)
         self.project_title = tk.StringVar(value="Nenhum projeto aberto")
-        ttk.Label(header, textvariable=self.project_title, style="Status.TLabel", anchor="e").pack(side="right")
+        self.project_header = ttk.Label(header, textvariable=self.project_title, style="Status.TLabel", anchor="e")
 
-        self.work_area = ttk.Panedwindow(self.root, orient="vertical", style="Console.TPanedwindow")
-        self.work_area.pack(fill="both", expand=True)
+        self.mode_pages = ttk.Frame(self.root)
+        self.mode_pages.pack(fill="both", expand=True)
+        self.work_area = ttk.Panedwindow(self.mode_pages, orient="vertical", style="Console.TPanedwindow")
         main = ttk.Frame(self.work_area)
         self.work_area.add(main, weight=6)
         rail = ttk.Frame(main, padding=(14, 19), style="Header.TFrame")
@@ -201,6 +256,9 @@ class Studio(GeometryUndo):
         self._build_solver()
         self._build_results()
         self.tabs.bind("<<NotebookTabChanged>>", self._stage_changed)
+        self.home = self._build_home()
+        self.cfdem_panel = CfdemPanel(self.mode_pages, self)
+        self.mode = None
 
         footer = ttk.Frame(self.root, padding=(20, 6), style="Header.TFrame")
         footer.pack(fill="x", side="bottom")
@@ -209,6 +267,48 @@ class Studio(GeometryUndo):
         self.progress.pack(side="right")
         self._show_report(None)
         self._show_solution(None)
+        self._switch_mode("home")
+
+    def _build_home(self):
+        home = ttk.Frame(self.mode_pages, padding=(36, 32))
+        ttk.Label(home, text="Tipo de simulação", style="Page.TLabel").pack(anchor="w", pady=(0, 22))
+        choices = ttk.Frame(home)
+        choices.pack(fill="x")
+        choices.columnconfigure((0, 1), weight=1, uniform="simulation-type")
+        for column, (mode, title, detail) in enumerate((
+            ("cfd", "CFD", "Escoamento em 2D ou 3D com OpenFOAM."),
+            ("cfdem", "CFD–DEM", "Escoamento acoplado a partículas com CFDEM e LIGGGHTS."),
+        )):
+            card = ttk.Frame(choices, style="Metric.TFrame", padding=20)
+            card.grid(row=0, column=column, sticky="nsew", padx=(0, 12) if column == 0 else (12, 0))
+            ttk.Label(card, text=title, style="MetricValue.TLabel").pack(anchor="w")
+            ttk.Label(card, text=detail, style="MetricCaption.TLabel", wraplength=360).pack(anchor="w", pady=(5, 18))
+            ttk.Button(card, text=f"Entrar em {title}", style="Accent.TButton",
+                       command=lambda target=mode: self._switch_mode(target)).pack(anchor="w")
+        return home
+
+    def _switch_mode(self, mode):
+        if self.worker or self.mode == mode:
+            return
+        pages = {"home": self.home, "cfd": self.work_area, "cfdem": self.work_area, "demo": self.cfdem_panel}
+        if self.mode is not None:
+            pages[self.mode].pack_forget()
+        self.mode = mode
+        pages[mode].pack(fill="both", expand=True)
+        if mode in ("cfd", "cfdem"):
+            self.cfd_menu_bar.pack(side="left")
+            self.project_header.pack(side="right")
+            self.root.after_idle(lambda: self._place_console(self.work_area.winfo_height() - self.console_height))
+            self.root.title(f"{self.project_title.get()} — FoamLSN {__version__}" if self.path else f"FoamLSN {__version__}")
+            label = "CFD–DEM" if mode == "cfdem" else "CFD"
+            self.status.set(f"{label} · {self.path.name}" if self.path else f"Abra ou crie um projeto {label}")
+            self._schedule_preview()
+        else:
+            self.cfd_menu_bar.pack_forget()
+            self.project_header.pack_forget()
+            self.root.title(f"FoamLSN {__version__}")
+            self.status.set("Escolha o tipo de simulação" if mode == "home" else "CFD–DEM · OpenFOAM 6 e LIGGGHTS")
+        self.home_button.configure(state="disabled" if mode == "home" else "normal")
 
     def _build_menus(self, header):
         self.menus = {}
@@ -234,21 +334,24 @@ class Studio(GeometryUndo):
         self.root.bind("<Control-z>",self.undo_geometry)
         edit.add_command(label="Editar sólido selecionado…", command=self.edit_solid)
         edit.add_command(label="Girar objeto 2D…", command=self.rotate_solid, accelerator="Ctrl+R")
-        self.root.bind("<Control-r>", lambda _: self.rotate_solid())
+        self.root.bind("<Control-r>", lambda _: self._file_shortcut(self.rotate_solid))
         edit.add_command(label="Remover sólido selecionado", command=self.remove_solid)
         edit.add_command(label="Condições de contorno…", command=self.edit_faces)
         scripts = self.menus["Scripts"]
         scripts.add_command(label="Salvar modelo Python…", command=self.save_script_template)
         scripts.add_command(label="Executar script de geometria…", command=self.apply_geometry_script)
+        scripts.add_command(label="Salvar exemplo de posições DEM", command=self._save_particle_template)
+        scripts.add_command(label="Executar script de partículas", command=self._apply_particle_script)
         view = self.menus["Exibir"]
         view.add_command(label="Mostrar ou ocultar console", command=self.toggle_console)
         view.add_command(label="Alternar tema claro/escuro", command=self.toggle_theme)
         self.menus["Ajuda"].add_command(label="Guia dos modelos", command=self._model_guide)
         self.menus["Ajuda"].add_command(label="Diagnóstico do OpenFOAM", command=self.diagnose)
         self.menus["Ajuda"].add_command(label="Diagnóstico da visualização", command=self.visualization_diagnostic)
+        self.menus["Ajuda"].add_command(label="Ensaios CFD–DEM", command=lambda: self._switch_mode("demo"))
 
     def _file_shortcut(self, action):
-        if self.worker is None and (action != self.save or self.path is not None):
+        if self.mode in ("cfd", "cfdem") and self.worker is None and (action != self.save or self.path is not None):
             action()
         return "break"
 
@@ -433,6 +536,7 @@ class Studio(GeometryUndo):
         self.mesh_cancel_button.pack(side="left")
         self.case_button = ttk.Button(actions, text="Abrir pasta da malha", command=self.open_case)
         self.case_button.pack(side="right")
+        self.dem_mesh_button = ttk.Button(side, text="Verificar malha para partículas", command=self._edit_dem_settings)
         checks = ttk.Frame(side, padding=(0, 9, 0, 0))
         checks.pack(fill="both", expand=True)
         self.quality_title = tk.StringVar(value="Qualidade da malha")
@@ -536,6 +640,8 @@ class Studio(GeometryUndo):
         ttk.Label(setup, text="ESCOAMENTO INCOMPRESSÍVEL", style="Section.TLabel").pack(anchor="w", pady=(1, 5))
         self.fluid_button = ttk.Button(setup, text="Biblioteca de fluidos…", command=lambda: select_fluid(self))
         self.fluid_button.pack(fill="x", pady=(1, 4))
+        self.dem_button = ttk.Button(setup, text="Partícula e acoplamento", command=self._edit_dem_settings)
+        self.dem_layout_button = ttk.Button(setup, text="Posições e saídas DEM", command=self._edit_dem_layout)
         for key, label in (
             ("fluid", "Fluido"),
             ("density", "Densidade ρ (kg/m³)"),
@@ -764,6 +870,7 @@ class Studio(GeometryUndo):
         self.export_button = ttk.Button(summary, text="Exportar resultados", style="Accent.TButton",
                                         command=self._result_export_dialog)
         self.export_button.pack(side="bottom", anchor="e", pady=(6, 0))
+        self.dem_history_button = ttk.Button(summary, text="Velocidades DEM", command=self._show_dem_history)
         panels.add(summary, weight=1)
 
     def _text(self, parent, width=50, height=8):
@@ -1391,7 +1498,7 @@ class Studio(GeometryUndo):
                 raise ValueError("Preencha os valores numéricos e use inteiros para células e iterações.") from error
             raise
         return Project(fields["name"], geometry, mesh, flow, self.solids, self.boundary_roles, self.profile,
-                       self.parts, self.volume_roles, self.external, self.patch_pairs)
+                       self.parts, self.volume_roles, self.external, self.patch_pairs, self.dem_settings)
 
     def _option(self, key, options, default):
         label = self.form[key][0].get()
@@ -1407,6 +1514,24 @@ class Studio(GeometryUndo):
 
     def _set_project_controls(self):
         is_open, busy = self.path is not None, self.worker is not None
+        coupled = self.mode == "cfdem"
+        if coupled and not self.dem_button.winfo_manager():
+            self.dem_button.pack(fill="x", pady=(1, 4), after=self.fluid_button)
+            self.dem_layout_button.pack(fill="x", pady=(1, 4), after=self.dem_button)
+        elif not coupled:
+            self.dem_button.pack_forget()
+            self.dem_layout_button.pack_forget()
+        self.dem_button.configure(state="normal" if is_open and not busy else "disabled")
+        dem_state = "normal" if coupled and is_open and not busy else "disabled"
+        self.dem_layout_button.configure(state=dem_state)
+        self.menus["Scripts"].entryconfigure("Executar script de partículas", state=dem_state)
+        if coupled and not self.dem_mesh_button.winfo_manager():
+            self.dem_mesh_button.pack(fill="x", pady=5, after=self.case_button.master)
+        elif not coupled:
+            self.dem_mesh_button.pack_forget()
+        self.dem_mesh_button.configure(state="normal" if is_open and not busy else "disabled")
+        self.home_button.configure(state="disabled" if busy or self.mode == "home" else "normal")
+        self.cfdem_panel.set_busy(busy, cancelable=busy and self.operation == "cfdem")
         imported = self.external is not None
         imported_cad = imported and not self.external["name"].lower().endswith(".msh")
         planar = self.form["mode"][0].get() != "3D"
@@ -1519,10 +1644,10 @@ class Studio(GeometryUndo):
         self.field_rows["tolerance"].winfo_children()[0].configure(
             text="Tolerância linear" if transient else "Tolerância SIMPLE")
         self.field_rows["iterations"].winfo_children()[0].configure(
-            text="Intervalos de saída" if transient and regime != "transient" else
+            text="Trocas CFD–DEM" if coupled else "Intervalos de saída" if transient and regime != "transient" else
             "Passos de tempo" if transient else "Iterações máximas")
         model = self._option("flow_model", FLOW_MODELS, "laminar")
-        solver = "pimpleFoam" if transient else "simpleFoam"
+        solver = "CFD–DEM" if coupled else "pimpleFoam" if transient else "simpleFoam"
         self.solver_name.set(solver if model == "laminar" else f"{solver} · {'URANS' if transient else 'RANS'}")
         self.model_help.configure(text=self._model_descriptions[model])
         gpu_available = bool(getattr(self.backend, "gpu_bashrc", "") and self.backend.version == "2606")
@@ -1557,10 +1682,11 @@ class Studio(GeometryUndo):
         self.menus["Editar"].entryconfigure("Condições de contorno…", state=project_state)
         self._set_export_state()
         self.generate_button.configure(state="normal" if is_open and not busy else "disabled")
+        self.simulate_button.configure(text="Executar CFD–DEM" if coupled else "Executar simulação")
         self.simulate_button.configure(state="normal" if is_open and not busy and self.mesh_approved else "disabled")
         self.menus["Ajuda"].entryconfigure("Diagnóstico do OpenFOAM", state="disabled" if busy else "normal")
         self.mesh_cancel_button.configure(state="normal" if busy and self.operation == "mesh" else "disabled")
-        self.cancel_button.configure(state="normal" if busy and self.operation == "simulation" else "disabled")
+        self.cancel_button.configure(state="normal" if busy and self.operation in ("simulation", "coupled") else "disabled")
 
     def _show_report(self, item):
         self.case = item[0] if item else None
@@ -1833,6 +1959,11 @@ class Studio(GeometryUndo):
         self._pick_boundary((("cad", tag), f"Face {tag}", role), event)
 
     def _show_solution(self, item):
+        if self.mode == "cfdem":
+            self._show_coupled_result(item)
+            return
+        self.coupled_result = None
+        self.dem_history_button.pack_forget()
         previous = getattr(self, "solution_case", None)
         self.solution_case = item[0] if item else None
         self.solution_reconstruction = item[1].get("reconstruction") if item else None
@@ -1885,9 +2016,308 @@ class Studio(GeometryUndo):
         self.paraview_button.configure(state=state)
         self.menus["Arquivo"].entryconfigure("Exportar resultados…", state=state)
 
+    def _show_coupled_result(self, item):
+        previous = self.coupled_result
+        self.coupled_result = item[0] if item else None
+        self.solution_case = self.coupled_result / "CFD" if item else None
+        self.solution_reconstruction = None
+        self.solution_button.configure(state="normal" if item else "disabled")
+        self._set_export_state()
+        if item:
+            _, result = item
+            cfd = self.solution_case
+            if previous != self.coupled_result or self.field_viewer.case != cfd:
+                times = field_times(cfd)
+                selected_reconstruction = result.get("reconstruction_mode") in ("latest", "sample")
+                if selected_reconstruction:
+                    times = [time for time in times if float(time) > 0]
+                try:
+                    self.dem_trajectory = particle_trajectory(self.coupled_result, times, result.get("dem_dt_s"))
+                except (OSError, ValueError) as error:
+                    self.dem_trajectory = {}
+                    self._put(self.console, f"Trajetórias DEM indisponíveis: {error}\n")
+                positions = particle_positions(cfd, [time for time in times if time not in self.dem_trajectory])
+                positions.update({time: tuple(point.position for point in points)
+                                  for time, points in self.dem_trajectory.items()})
+                if result.get("initial_positions_m") and "0" in times:
+                    positions.setdefault("0", tuple(tuple(point) for point in result["initial_positions_m"]))
+                diameter = result.get("diameter_m", 0.0)
+                planar = result.get("planar")
+                if planar is None:
+                    model = self.coupled_result / "input.json"
+                    planar = model.is_file() and Project.load(model).geometry.planar
+                self.field_viewer.set_case(cfd, result["cfd_output"], native_volume=not planar, native_planar=planar,
+                                           markers=positions, marker_radius=diameter / 2,
+                                           skip_initial=selected_reconstruction)
+            if self.tabs.select() == str(self.results):
+                self.field_viewer.load()
+            self.dem_history_button.pack(side="bottom", anchor="e", pady=(6, 0))
+            speed = result["particle_velocity_m_s"][1]
+            final_count = result.get("particles_final", len(self.field_viewer.markers.get(result["cfd_output"], ())))
+            label = "Vy do centro de massa" if result.get("velocity_statistic") == "center_of_mass" else "Vy da partícula"
+            final_line = f"{label} no instante final: {speed:.6g} m/s" if final_count else "Sem partículas no quadro final."
+            message = (f"CFD–DEM concluído em t = {result['cfd_output']} s\n"
+                       f"{result['exchanges']} trocas · {result['cells']:,} células\n"
+                       f"{result['particles']} inseridas · {final_count} no quadro final\n{final_line}")
+            if "reconstructed_frames" in result:
+                message += f"\nQuadros CFD reconstruídos: {result['reconstructed_frames']}"
+            if result.get("solver") and result.get("coupling_mode") in COUPLING_LABELS:
+                message += f"\n{result['solver']} · {COUPLING_LABELS[result['coupling_mode']]}"
+                if result.get("particle_geometry") == "cylinder2d":
+                    message += " · Cilindros 2D"
+        else:
+            self.dem_trajectory = {}
+            self.dem_history_button.pack_forget()
+            self.field_viewer.set_case(None)
+            message = ("Aguardando o resultado acoplado deste projeto." if self.mesh_approved
+                       else "Gere e verifique a malha na aba Malha.")
+        self._put(self.solution, message, replace=True)
+        if self.worker is None:
+            self.solver_state.set(message.splitlines()[0])
+
+    def _show_dem_history(self):
+        if not self.coupled_result:
+            return
+        try:
+            rows = dem_samples(self.coupled_result / "DEM/post/velocity.txt")
+        except (OSError, ValueError) as error:
+            messagebox.showerror("Histórico DEM", str(error), parent=self.root)
+            return
+        _, panel = panel_for(self.root, "Velocidades DEM")
+        series = {"Resumo da execução": rows}
+        if self.dem_trajectory:
+            series = {"Centro de massa": rows}
+            for time, points in self.dem_trajectory.items():
+                for point in points:
+                    series.setdefault(f"Partícula {point.identifier}", []).append((float(time), *point.velocity))
+        choice = ttk.Combobox(panel, values=tuple(series), state="readonly")
+        choice.current(0)
+        choice.pack(anchor="w", pady=(0, 5))
+        text = self._text(panel, width=57, height=15)
+
+        def display(_event=None):
+            self._put(text, "Tempo (s)           Vx           Vy           Vz (m/s)\n" +
+                      "".join(f"{row[0]:10.6g} {row[1]:12.6g} {row[2]:12.6g} {row[3]:12.6g}\n"
+                              for row in series[choice.get()]), replace=True)
+
+        choice.bind("<<ComboboxSelected>>", display)
+        display()
+
+    def _edit_dem_settings(self):
+        dialog, panel = panel_for(self.root, "Partículas e acoplamento")
+        dem = self.dem_settings or DemSettings()
+        automatic, manual = "Automática pela malha", "Posições definidas"
+        mode = tk.StringVar(master=dialog, value=manual if dem.positions_for_insertion else automatic)
+        entries = ttk.Frame(panel)
+        entries.pack(fill="x")
+        ttk.Label(entries, text="Inserção inicial").grid(row=0, column=0, sticky="w", padx=(0, 10), pady=3)
+        selector = ttk.Combobox(entries, textvariable=mode, values=(automatic, manual) if dem.positions_m else (automatic,),
+                                width=24, state="readonly")
+        selector.grid(row=0, column=1, sticky="ew", pady=3)
+        values = {}
+        widgets = {}
+        for row, (key, label, value) in enumerate((
+            ("particles", "Quantidade de partículas", dem.particles), ("diameter", "Diâmetro (µm)", dem.diameter_um),
+            ("density", "Densidade (kg/m³)", dem.density), ("young", "Módulo de Young (Pa)", dem.young_pa),
+            ("poisson", "Coeficiente de Poisson", dem.poisson), ("substeps", "Passos DEM por troca", dem.substeps),
+            ("profile", "Perfil CFDEM no Ubuntu", self.settings.get("cfdem_profile", "")),
+        ), start=1):
+            ttk.Label(entries, text=label).grid(row=row, column=0, sticky="w", padx=(0, 10), pady=3)
+            field = values[key] = tk.StringVar(master=dialog, value=value)
+            widget = widgets[key] = ttk.Entry(entries, textvariable=field, width=26)
+            widget.grid(row=row, column=1, sticky="ew", pady=3)
+        layout_hint = tk.StringVar(master=dialog)
+        coupling = tk.StringVar(master=dialog, value=COUPLING_LABELS[dem.coupling])
+        row = entries.grid_size()[1]
+        ttk.Label(entries, text="Acoplamento").grid(row=row, column=0, sticky="w", padx=(0, 10), pady=3)
+        ttk.Combobox(entries, textvariable=coupling, values=tuple(COUPLING_LABELS.values()), state="readonly",
+                     width=31).grid(row=row, column=1, sticky="ew", pady=3)
+        ttk.Label(panel, textvariable=layout_hint,
+                  wraplength=410).pack(anchor="w", pady=6)
+        details = tk.StringVar(master=dialog)
+        ttk.Label(panel, textvariable=details, wraplength=440, justify="left").pack(anchor="w", pady=(0, 8))
+
+        def read():
+            numbers = {key: var.get().strip().replace(",", ".") for key, var in values.items() if key != "profile"}
+            return replace(dem, diameter_um=float(numbers["diameter"]), density=float(numbers["density"]),
+                           substeps=int(numbers["substeps"]),
+                           particles=len(dem.positions_m) if mode.get() == manual else int(numbers["particles"]),
+                           young_pa=float(numbers["young"]), poisson=float(numbers["poisson"]),
+                           use_positions=mode.get() == manual,
+                           coupling=next(key for key, label in COUPLING_LABELS.items() if label == coupling.get()))
+
+        def diagnose(use_suggestion=False):
+            try:
+                settings = read()
+                project = self._input()
+                flow = project.flow
+                report = self._load_report(project)
+                metrics = report[1].get("metrics", {}) if report else {}
+                volume = metrics.get("Volume mínimo (m³)")
+                thickness = project.geometry.depth if project.geometry.planar else None
+                cylinder = thickness and settings.coupling in ("auto", "resolved")
+                estimate = dem_sizing(settings, cfd_dt=flow.delta_t, inlet_speed=flow.inlet_speed,
+                                      kinematic_viscosity=flow.viscosity, fluid_density=flow.density,
+                                      min_cell_volume=volume, cylinder_thickness=thickness if cylinder else None)
+                regime = "resolved" if cylinder else settings.coupling
+                if volume:
+                    regime, size_ratio, _, _, _ = coupling_regime(settings, flow.density, volume, thickness=thickness)
+                limit = 0.1 * min(estimate.rayleigh, estimate.hertz) if regime == "resolved" else estimate.step_limit
+                substeps = max(1, math.ceil(flow.delta_t / limit))
+                if use_suggestion:
+                    values["substeps"].set(str(substeps))
+                current = flow.delta_t / (substeps if use_suggestion else settings.substeps)
+                lines = [f"Regime previsto: {COUPLING_LABELS[regime]}",
+                         f"Passo DEM atual {current:.3g} s · sugerido até {limit:.3g} s ({substeps:,} subpassos)."]
+                if cylinder:
+                    lines.append("Cilindros atravessam a espessura da malha e se movem no plano XY. "
+                                 "Confirme a estimativa de passo reduzindo o passo DEM.")
+                    if volume:
+                        lines.append(f"Menor célula no plano · Δeq/dp = {size_ratio:.3g}. "
+                                     "Refine a malha ao redor do cilindro e compare os resultados.")
+                elif regime == "resolved":
+                    lines.append("Use células suficientemente finas ao redor da esfera.")
+                else:
+                    lines.append(f"Troca CFD–DEM atual {flow.delta_t:.3g} s · referência conservadora {estimate.exchange_limit:.3g} s.")
+                    if project.geometry.planar and regime in ("one_way", "two_way"):
+                        lines.append("Este modelo usa esferas. Selecione Automático para cilindros 2D.")
+                if estimate.volume_ratio is not None and regime != "resolved":
+                    ratio = estimate.volume_ratio
+                    status = ("Célula pequena para o modelo não resolvido." if ratio < 3 else
+                              "Célula muito maior que a partícula. Revise a resolução local do escoamento." if ratio > 10000 else
+                              "O volume mínimo passa na triagem do CFDEM.")
+                    lines.extend((f"Menor célula/partícula: Vc/Vp = {ratio:.3g}, Δeq/dp = {estimate.cell_ratio:.3g}.",
+                                  f"Courant estimado da troca: {estimate.estimated_courant:.3g}. {status}"))
+                elif not volume:
+                    lines.append("Gere e verifique a malha para obter o volume mínimo das células.")
+                details.set("\n".join(lines))
+            except (ValueError, ArithmeticError) as error:
+                details.set(f"Revise os parâmetros para calcular a sugestão. {error}")
+
+        def apply():
+            try:
+                settings = read()
+                profile = values["profile"].get().strip()
+                if profile and not profile.startswith("/"):
+                    raise ValueError("Informe o caminho absoluto do perfil no Ubuntu.")
+            except ValueError as error:
+                messagebox.showerror("Partícula e acoplamento", str(error), parent=dialog)
+                return
+            self.dem_settings = settings
+            self.settings["cfdem_profile"] = profile
+            self._persist_settings()
+            dialog.destroy()
+            self._schedule_preview()
+
+        actions = ttk.Frame(panel)
+        actions.pack(fill="x")
+        ttk.Button(actions, text="Usar passo sugerido", command=lambda: diagnose(True)).pack(side="left")
+        ttk.Button(actions, text="Aplicar", style="Accent.TButton", command=apply).pack(side="right")
+        for key, value in values.items():
+            if key != "profile":
+                value.trace_add("write", lambda *_: diagnose())
+        coupling.trace_add("write", lambda *_: diagnose())
+        automatic_count = str(dem.particles)
+
+        def change_mode(_event=None):
+            nonlocal automatic_count
+            if mode.get() == manual:
+                automatic_count = values["particles"].get()
+                values["particles"].set(str(len(dem.positions_m)))
+                widgets["particles"].configure(state="disabled")
+                layout_hint.set("Cada posição gera uma partícula. Escolha a inserção automática para digitar a quantidade.")
+            else:
+                widgets["particles"].configure(state="normal")
+                values["particles"].set(automatic_count)
+                layout_hint.set("A quantidade é livre dentro das células disponíveis. As posições manuais ficam salvas.")
+
+        selector.bind("<<ComboboxSelected>>", change_mode)
+        change_mode()
+
+    def _edit_dem_layout(self):
+        try:
+            project = self._input(mesh_only=True)
+            mesh_case = self._load_report(project) if self.path else None
+            project = snappy_case_project(project)
+            needs_mesh = project.mesh.method in ("gmsh3d", "external") and mesh_case is None
+            ports = [] if needs_mesh else [name for name, role, _ in simulation_boundary_specs(
+                mesh_case[0] if mesh_case else None, project) if role in ("inlet", "outlet")]
+        except (OSError, ValueError) as error:
+            messagebox.showerror("Posições e saídas DEM", str(error), parent=self.root)
+            return
+        current = self.dem_settings or DemSettings()
+        dialog, panel = panel_for(self.root, "Posições e saídas DEM")
+        dims = "X Y, ou X Y Z" if project.geometry.planar else "X Y Z"
+        planar_hint = ""
+        if project.geometry.planar and current.coupling in ("auto", "resolved"):
+            dims = "X Y"
+            planar_hint = "\nO cilindro fica centralizado na espessura da malha."
+        ttk.Label(panel, text=f"Posições iniciais em metros ({dims}), uma por linha.\nVazio usa a inserção automática.{planar_hint}",
+                  justify="left").pack(anchor="w", pady=(0, 6))
+        editor = tk.Text(panel, width=46, height=7, background=self.console.cget("background"),
+                         foreground=self.console.cget("foreground"), insertbackground=self.console.cget("foreground"))
+        editor.pack(fill="both", expand=True)
+        editor.insert("1.0", "\n".join(" ".join(f"{value:.15g}" for value in point) for point in current.positions_m))
+        ttk.Label(panel, text="Fronteiras por onde o DEM pode sair", style="Section.TLabel").pack(anchor="w", pady=(10, 5))
+        port_list = tk.Listbox(panel, selectmode="multiple", exportselection=False, height=max(1, min(5, len(ports))),
+                               background=self.console.cget("background"), foreground=self.console.cget("foreground"))
+        port_list.pack(fill="x")
+        allowed = set(ports if current.exit_patches is None else current.exit_patches)
+        for index, name in enumerate(ports):
+            port_list.insert("end", name)
+            if name in allowed:
+                port_list.selection_set(index)
+        note = ("Gere a malha para listar as entradas e saídas." if needs_mesh else
+                "Os portos desmarcados funcionam como paredes para o DEM. O contorno do fluido é preservado.")
+        ttk.Label(panel, text=note, wraplength=390).pack(anchor="w", pady=6)
+
+        def apply():
+            try:
+                lines = (line.split("#", 1)[0].split() for line in editor.get("1.0", "end-1c").splitlines())
+                points = tuple(tuple(float(value.replace(",", ".")) for value in line) for line in lines if line)
+                if not project.geometry.planar and any(len(point) != 3 for point in points):
+                    raise ValueError("No CFD 3D, informe X Y Z para cada partícula.")
+                exits = current.exit_patches if needs_mesh else tuple(ports[i] for i in port_list.curselection())
+                use_positions = bool(points) and (current.use_positions or points != current.positions_m)
+                self.dem_settings = replace(current, positions_m=points, exit_patches=exits, use_positions=use_positions)
+            except ValueError as error:
+                messagebox.showerror("Posições e saídas DEM", str(error), parent=dialog)
+                return
+            dialog.destroy()
+            self._schedule_preview()
+
+        ttk.Button(panel, text="Aplicar", style="Accent.TButton", command=apply).pack(anchor="e")
+
+    def _save_particle_template(self):
+        name = filedialog.asksaveasfilename(parent=self.root, initialdir=self.workspace,
+                                            title="Salvar exemplo de posições DEM", initialfile="particulas.py",
+                                            defaultextension=".py", filetypes=[("Script Python", "*.py")])
+        if name:
+            try:
+                Path(name).write_text(PARTICLE_TEMPLATE, encoding="utf-8")
+            except OSError as error:
+                messagebox.showerror("Salvar exemplo", str(error), parent=self.root)
+
+    def _apply_particle_script(self):
+        try:
+            project = self._input()
+        except ValueError as error:
+            messagebox.showerror("Script de partículas", str(error), parent=self.root)
+            return
+        name = filedialog.askopenfilename(parent=self.root, initialdir=self.workspace,
+                                          title="Executar script de partículas", filetypes=[("Script Python", "*.py")])
+        if name:
+            def generate():
+                return run_particle_script(Path(name), project, lambda line: self.events.put(("log", line)),
+                                           self.cancel, workspace=self.workspace).dem
+
+            self._start("particle_script", generate)
+
     def _load_solution(self, project):
         if project and self.mesh_approved:
             try:
+                if self.mode == "cfdem":
+                    return latest_coupled_result(self.case, project)
                 return latest_simulation(self.case, project)
             except (OSError, ValueError) as error:
                 self._put(self.console, f"Resultado indisponível: {error}\n")
@@ -1974,14 +2404,15 @@ class Studio(GeometryUndo):
         self.console_handle.configure(background=panel)
         self._paint_console_handle()
         self.style.configure("Horizontal.TProgressbar", background=accent, troughcolor=background, bordercolor=background)
-        for widget in (self.console, self.report, self.solution):
+        for widget in (self.console, self.report, self.solution, self.cfdem_panel.console):
             widget.configure(background=panel, foreground=text, selectbackground=active)
         self.solid_list.configure(background=panel, foreground=text, selectbackground=active, selectforeground=text)
         self.root.option_add("*TCombobox*Listbox.background", panel)
         self.root.option_add("*TCombobox*Listbox.foreground", text)
         self.root.option_add("*TCombobox*Listbox.selectBackground", active)
         self.root.option_add("*TCombobox*Listbox.selectForeground", text)
-        for view in (self.viewport, self.mesh_viewport, self.boundary_view, self.residual_plot, self.field_viewer):
+        for view in (self.viewport, self.mesh_viewport, self.boundary_view, self.residual_plot, self.field_viewer,
+                     self.cfdem_panel.field_viewer):
             view.dark = self.dark
             view.redraw()
         for view in (self.mesh_volume, self.cad_boundary_view, self.import_geometry_view):
@@ -2030,6 +2461,7 @@ class Studio(GeometryUndo):
             messagebox.showerror("Abrir projeto", str(error))
             return
         self.path = path
+        self._switch_mode("cfdem" if self.mode == "cfdem" or project.dem else "cfd")
         self._apply_project_form(project)
         prior = [name for name in self.settings.get("recent", []) if name != str(path)]
         self.settings["recent"] = [str(path), *prior][:10]
@@ -2046,6 +2478,7 @@ class Studio(GeometryUndo):
         self._cancel_periodic_pick()
         self.boundary_view.selected = None
         self.saved_flow = project.flow
+        self.dem_settings = project.dem
         self._legacy_mesh_method = project.mesh.method
         self.solids = project.solids
         self.parts = project.parts
@@ -2096,7 +2529,10 @@ class Studio(GeometryUndo):
             try:
                 if path.exists():
                     raise FileExistsError("Use outro nome ou abra o projeto existente.")
-                Project(path.name.removesuffix(".foamstudio.json")).save(path)
+                coupled = self.mode == "cfdem"
+                flow = Flow(regime="transient", cores=2, delta_t=0.001, iterations=5, max_courant=0) if coupled else Flow()
+                Project(path.name.removesuffix(".foamstudio.json"), flow=flow,
+                        dem=DemSettings() if coupled else None).save(path)
                 self._load(path)
             except (OSError, ValueError) as error:
                 messagebox.showerror("Criar projeto", str(error))
@@ -2246,7 +2682,7 @@ class Studio(GeometryUndo):
             flow = project.flow
             if flow.adaptive and (not geometry.geometry.planar or geometry.mesh.method not in ADAPTIVE_METHODS):
                 flow = replace(flow, adaptive=False)
-            return replace(geometry, name=project.name, flow=flow)
+            return replace(geometry, name=project.name, flow=flow, dem=project.dem)
 
         self._start("script", generate)
 
@@ -2311,6 +2747,18 @@ class Studio(GeometryUndo):
         ttk.Button(panel, text="Exportar", style="Accent.TButton", command=begin).pack(anchor="e")
 
     def _result_export_dialog(self):
+        if self.coupled_result and self.worker is None:
+            case = self.coupled_result
+            name = filedialog.asksaveasfilename(parent=self.root, title="Exportar resultados CFD–DEM",
+                                                initialdir=self.path.parent, initialfile="resultado-cfdem.zip",
+                                                defaultextension=".zip", filetypes=[("Resultados ZIP", "*.zip")])
+            if name:
+                def export():
+                    export_coupled_result(case, Path(name), self.cancel)
+                    return f"Resultados CFD–DEM exportados · {Path(name).name}"
+
+                self._start("export", export)
+            return
         case = self.solution_case
         if case is None or self.worker is not None:
             return
@@ -2386,44 +2834,62 @@ class Studio(GeometryUndo):
             self._start("mesh", mesh)
 
     def simulate(self):
+        if self.mode == "cfdem" and self.dem_settings is None:
+            self.dem_settings = DemSettings()
         project = self.save()
         if project:
             project_path = self.path
+            coupled = self.mode == "cfdem"
+            profile = self.settings.get("cfdem_profile", "")
+            if coupled:
+                try:
+                    validate_coupled_project(project)
+                except ValueError as error:
+                    messagebox.showerror("Executar CFD–DEM", str(error), parent=self.root)
+                    return
             transient = project.flow.transient
             self.residual_plot.transient = transient
             self.run_tolerance = None if transient else project.flow.tolerance
             self.run_courant = project.flow.max_courant if project.flow.courant_controlled else None
             self.solver_history = SolverHistory(project.flow.density, project.flow.adaptive)
-            self.run_solver = project.flow.solver
+            self.run_solver = "CFD–DEM" if coupled else project.flow.solver
 
             def solve():
+                if coupled:
+                    return run_coupled_project(project_path, project, self.backend, profile,
+                                               lambda line: self.events.put(("log", line)), self.cancel)
                 case, result = run_simulation(project_path, project, self.backend,
                                               lambda line: self.events.put(("log", line)), self.cancel)
                 label = (f"t = {result['time']} s" if transient else
                          "convergência atingida" if result["converged"] else "convergência não confirmada")
                 return f"Simulação concluída · {label} · {case.name}"
 
-            self._start("simulation", solve)
+            self._start("coupled" if coupled else "simulation", solve)
 
     def _start(self, operation, function):
         self.operation = operation
         self.cancel.clear()
-        if operation == "diagnostic":
+        if operation == "cfdem":
+            self.cfdem_panel.tabs.select(self.cfdem_panel.log_page)
+            self._put(self.cfdem_panel.console, "", replace=True)
+        elif operation == "diagnostic":
             self.show_console()
             self.console.focus_set()
-        elif operation in ("mesh", "simulation"):
+        elif operation in ("mesh", "simulation", "coupled"):
             self.tabs.select(self.quality if operation == "mesh" else self.simulation)
         else:
             self.show_console()
-        if operation == "simulation":
+        if operation in ("simulation", "coupled"):
             self._update_solver_graph()
             self.solver_state.set(f"Executando {self.run_solver}…")
-        if operation in ("diagnostic", "mesh", "simulation"):
+        if operation in ("diagnostic", "mesh", "simulation", "coupled"):
             self._put(self.console, "", replace=True)
         self.status.set({"diagnostic": "Consultando OpenFOAM...", "mesh": "Gerando e verificando malha...",
                          "simulation": f"Executando {self.solver_name.get()}...", "export": "Exportando resultados...",
                          "bundle": "Salvando projeto ZIP...", "restore": "Restaurando projeto ZIP...",
-                         "script": "Executando script de geometria...", "import": "Importando geometria ou malha..."}[operation])
+                         "script": "Executando script de geometria...", "import": "Importando geometria ou malha...",
+                         "cfdem": "Executando tarefa CFD–DEM...", "coupled": "Preparando e executando CFD–DEM...",
+                         "particle_script": "Executando script de partículas..."}[operation])
         self.progress.start(12)
 
         def execute():
@@ -2450,22 +2916,40 @@ class Studio(GeometryUndo):
                 break
             if event == "log":
                 lines.append(value)
-                if self.operation == "simulation":
+                if self.operation in ("simulation", "coupled"):
                     for line in value.splitlines():
                         residuals_changed = self.solver_history.add(line) or residuals_changed
             else:
-                if self.operation == "simulation" and residuals_changed:
+                if self.operation in ("simulation", "coupled") and residuals_changed:
                     self._update_solver_graph()
                     residuals_changed = False
                 self.worker = None
                 self.progress.stop()
-                if self.operation == "restore" and isinstance(value, Path):
+                if self.operation == "coupled" and isinstance(value, tuple):
+                    self.tabs.select(self.results)
+                    self._show_coupled_result(value)
+                    value = "Simulação CFD–DEM concluída."
+                elif self.operation == "coupled":
+                    self.solver_state.set(value)
+                elif self.operation == "cfdem" and isinstance(value, Path):
+                    try:
+                        self.cfdem_panel.show_result(value)
+                        value = f"CFD–DEM concluído · {value.name}"
+                    except (OSError, ValueError, TypeError, KeyError) as error:
+                        lines.append(f"\n{error}\n")
+                        value = "Falha ao abrir o resultado CFD–DEM. Consulte o console."
+                elif self.operation == "restore" and isinstance(value, Path):
                     self._load(value)
                     value = f"Projeto restaurado · {value.parent.name}"
                 elif self.operation == "import" and isinstance(value, Path):
                     self._load(value)
                     self.tabs.select(self.quality)
                     value = "Importação concluída. Confira a qualidade e atribua os grupos em Física."
+                elif self.operation == "particle_script" and isinstance(value, DemSettings):
+                    self.dem_settings = value
+                    self.tabs.select(self.physics)
+                    self._schedule_preview()
+                    value = f"{value.particles} posições DEM importadas · salve o projeto para gravar"
                 elif self.operation == "script" and isinstance(value, Project):
                     self._apply_project_form(value)
                     self.tabs.select(self.geometry)
@@ -2483,7 +2967,8 @@ class Studio(GeometryUndo):
                     self.root.destroy()
                     return
         if lines:
-            self._put(self.console, "".join(lines))
+            console = self.cfdem_panel.console if self.operation == "cfdem" else self.console
+            self._put(console, "".join(lines))
         if residuals_changed:
             self._update_solver_graph()
             step = (f"t = {self.solver_history.time:g} s" if self.residual_plot.transient else
@@ -2493,6 +2978,17 @@ class Studio(GeometryUndo):
 
     def open_paraview(self):
         if not self.solution_case:
+            return
+        if self.coupled_result:
+            try:
+                cfd = self.solution_case
+                times = field_times(cfd)
+                marker, particles = paraview_case(self.coupled_result, times, self.field_viewer.markers,
+                                                  dem_samples(self.coupled_result / "DEM/post/velocity.txt"),
+                                                  trajectory=self.dem_trajectory)
+                self._launch_paraview(marker, additional_data=particles)
+            except (OSError, ValueError) as error:
+                messagebox.showerror("ParaView", str(error), parent=self.root)
             return
         case = self.solution_case
         segments = sorted((case / "decomposed").glob("ate_*/case.foam"),
@@ -2517,9 +3013,18 @@ class Studio(GeometryUndo):
         marker = segments[0] if segments else case / "case.foam"
         self._launch_paraview(marker, decomposed=bool(segments or (self.solution_reconstruction and processor_results(case))))
 
-    def _launch_paraview(self, marker, *, decomposed=False):
-        binary = self.settings.get("paraview_executable") or shutil.which("paraview")
+    def _launch_paraview(self, marker, *, decomposed=False, additional_data=()):
+        binary = self.settings.get("paraview_executable")
         if not binary or not Path(binary).is_file():
+            binary = shutil.which("paraview")
+        if not binary and sys.platform == "win32":
+            for folder in (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)")):
+                if folder:
+                    installed = sorted(Path(folder).glob("ParaView*/bin/paraview.exe"), reverse=True)
+                    if installed:
+                        binary = str(installed[0])
+                        break
+        if not binary:
             binary = filedialog.askopenfilename(parent=self.root, title="Selecione o executável do ParaView",
                                                filetypes=[("Executável", "*.exe"), ("Todos", "*")])
         if not binary:
@@ -2531,7 +3036,7 @@ class Studio(GeometryUndo):
                 messagebox.showinfo("Série transiente no ParaView",
                                     "No painel Properties, selecione Case Type → Decomposed Case e clique em Apply.",
                                     parent=self.root)
-            subprocess.Popen([binary, f"--data={marker.resolve()}"])
+            subprocess.Popen([binary, f"--data={marker.resolve()}", *(str(path.resolve()) for path in additional_data)])
         except OSError as error:
             messagebox.showerror("ParaView", str(error))
             return
@@ -2539,9 +3044,11 @@ class Studio(GeometryUndo):
         self._persist_settings()
 
     def open_case(self, solution=False):
-        case = self.solution_case if solution else self.case
-        if not case:
-            return
+        case = (self.coupled_result or self.solution_case) if solution else self.case
+        if case:
+            self._open_case_folder(case)
+
+    def _open_case_folder(self, case):
         try:
             if sys.platform == "win32":
                 os.startfile(case)
@@ -2559,16 +3066,26 @@ class Studio(GeometryUndo):
             self.root.destroy()
 
 
-def launch(backend, *, workspace=None, smoke_test=False):
+def launch(backend, *, workspace=None, smoke_test=False, cfdem_profile=""):
+    if sys.platform == "win32":
+        import ctypes
+
+        set_app_id = ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID
+        set_app_id.argtypes = (ctypes.c_wchar_p,)
+        set_app_id.restype = ctypes.c_long
+        set_app_id("Ig80r.FoamLSN")
     root = tk.Tk()
     if smoke_test:
         root.withdraw()
         with TemporaryDirectory() as directory:
             app = Studio(root, backend, Path(directory))
+            app._switch_mode("cfd")
             app.tabs.select(app.quality)
+            root.update()
+            app._switch_mode("cfdem")
             root.update()
             root.destroy()
         return 0
-    Studio(root, backend, workspace)
+    Studio(root, backend, workspace, cfdem_profile=cfdem_profile)
     root.mainloop()
     return 0

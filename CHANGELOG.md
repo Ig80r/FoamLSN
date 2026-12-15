@@ -1,5 +1,14 @@
 # Histórico de mudanças
 
+## 0.22.0 - 2026-12-15
+
+- Fluxo CFD–DEM integrado às etapas de geometria, malha, física, solver e resultados.
+- Partículas múltiplas, posições por coordenadas ou scripts Python e saídas DEM configuráveis.
+- Fronteira imersa para esferas em 3D e cilindros em 2D.
+- Visualização de partículas e exportação da série temporal para o ParaView.
+- Reconstrução de todos os resultados, do último tempo ou de uma amostra.
+- Instalação do perfil OpenFOAM Foundation 6, CFDEM e LIGGGHTS no Ubuntu do WSL, com reaproveitamento do perfil existente.
+
 ## 0.21.0 — 2026-12-14
 
 - Identidade FoamLSN com logo, ícone e paleta verde e laranja.

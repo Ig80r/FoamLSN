@@ -206,3 +206,17 @@ def export_result(case, destination, format_key, backend, emit, cancel):
         _check_cancel(cancel)
         _require_new(destination)
         result.rename(destination)
+
+
+def export_coupled_result(case, destination, cancel):
+    """Export the paired native CFD and DEM results together."""
+    _require_new(destination)
+    with TemporaryDirectory(dir=destination.parent, prefix=".foamstudio-") as temp:
+        output = Path(temp) / "result.zip"
+        with ZipFile(output, "w", ZIP_DEFLATED, compresslevel=3) as archive:
+            for file in _case_files(case, lambda _: True):
+                _check_cancel(cancel)
+                archive.write(file, file.relative_to(case).as_posix())
+        _check_cancel(cancel)
+        _require_new(destination)
+        output.rename(destination)

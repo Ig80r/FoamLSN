@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "foamstudio"
-version = "0.21.0"
+version = "0.22.0"
 description = "Desktop workspace for OpenFOAM CFD cases"
 requires-python = ">=3.12"
 
@@ -16,7 +16,7 @@ gmsh = ["gmsh>=4.12,<5"]
 foamstudio = "foamstudio.__main__:main"
 
 [tool.setuptools.package-data]
-foamstudio = ["bridge.sh", "assets/*.png", "assets/*.svg", "assets/*.ico", "_raster.dll", "_raster.so", "_slicer*.dll", "_slicer*.so"]
+foamstudio = ["bridge.sh", "cfdem_smoke.sh", "assets/*.png", "assets/*.svg", "assets/*.ico", "assets/cfdem-cylinder/*.C", "assets/cfdem-cylinder/*.H", "assets/cfdem-cylinder/Make/*", "_raster.dll", "_raster.so", "_slicer*.dll", "_slicer*.so"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

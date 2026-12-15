@@ -36,6 +36,9 @@ def supervise(command, *, cwd):
 
 
 def main(arguments):
+    if arguments[0] == "--command":
+        _, cwd, *command = arguments
+        return supervise(command, cwd=cwd)
     utility, case_option, case_path, *options = arguments
 
     def execute(path, cwd):

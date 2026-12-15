@@ -23,7 +23,7 @@ UBUNTU = "Ubuntu-24.04"
 SYSTEM = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
 POWERSHELL = SYSTEM / "WindowsPowerShell/v1.0/powershell.exe"
 UNINSTALL = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\FoamStudio"
-STEPS = ("Instalar WSL / Ubuntu e OpenFOAM se faltarem", "Instalar somente o FoamStudio")
+STEPS = ("Instalar OpenFOAM e CFD–DEM", "Instalar somente o OpenFOAM", "Instalar somente o FoamLSN")
 
 
 def command(arguments, timeout=35):
@@ -119,7 +119,7 @@ def installed_location():
         return None
 
 
-def install(payload, options, distro, register=True):
+def install(payload, options, distro, register=True, *, cfdem_profile=""):
     workspace = options.destination / "workspace"
     target = options.destination / "app"
     if target.exists() and not (target / "installation.json").is_file():
@@ -137,6 +137,7 @@ def install(payload, options, distro, register=True):
         (staging / "installation.json").write_text(json.dumps({
             "distro": backend.distro, "version": backend.version, "bashrc": backend.bashrc,
             "wsl_executable": backend.wsl_executable, "workspace": str(workspace),
+            "cfdem_profile": cfdem_profile,
         }, ensure_ascii=False, indent=2), encoding="utf-8")
         if target.exists():
             target.rename(backup)
@@ -154,7 +155,7 @@ def install(payload, options, distro, register=True):
         uninstall = options.destination / "uninstall.ps1"
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER, UNINSTALL) as key:
             for name, value in {
-                "DisplayName": "FoamStudio", "DisplayVersion": APP_VERSION, "DisplayIcon": str(launcher),
+                "DisplayName": "FoamLSN", "DisplayVersion": APP_VERSION, "DisplayIcon": str(launcher),
                 "InstallLocation": str(options.destination),
                 "UninstallString": f'"{POWERSHELL}" -NoProfile -ExecutionPolicy Bypass -File "{uninstall}"',
             }.items():
@@ -215,20 +216,35 @@ if ($process.ExitCode -ne 0) { throw "A instalação do WSL retornou $($process.
     return distro
 
 
+def provision_cfdem(payload, options, distro, status):
+    arguments = [options.wsl, "-d", distro, "--exec", "bash", wsl_path(payload / "install_cfdem.sh")]
+    code, profile = command([*arguments, "--locate"], timeout=60)
+    if code:
+        status("Preparando o CFD–DEM no Ubuntu. A primeira compilação pode demorar. "
+               "Use a janela do terminal se o sudo solicitar a senha.")
+        if interactive(arguments):
+            raise OSError("A instalação do CFD–DEM falhou. Consulte "
+                          "~/.local/share/foamlsn/cfdem-6/install.log no Ubuntu.")
+        code, profile = command([*arguments, "--locate"], timeout=60)
+    if code or not profile.splitlines() or not profile.splitlines()[-1].startswith("/"):
+        raise OSError("O instalador não conseguiu confirmar o perfil CFD–DEM no Ubuntu selecionado.")
+    return profile.splitlines()[-1]
+
+
 class Setup:
     def __init__(self, root, payload):
         self.root = root
         self.payload = payload
         self.events = queue.Queue()
         self.busy = False
-        root.title("Instalar FoamStudio")
+        root.title("Instalar FoamLSN")
         root.minsize(735, 435)
         style = ttk.Style(root)
         style.theme_use("clam")
         form = ttk.Frame(root, padding=(26, 18))
         form.pack(fill="both", expand=True)
         form.columnconfigure(1, weight=1)
-        ttk.Label(form, text=f"FoamStudio {APP_VERSION}", font=("Segoe UI", 20, "bold")).grid(
+        ttk.Label(form, text=f"FoamLSN {APP_VERSION}", font=("Segoe UI", 20, "bold")).grid(
             row=0, column=0, columnspan=3, sticky="w")
         ttk.Label(form, text="Configure o ambiente da simulação e instale o aplicativo para este usuário.").grid(
             row=1, column=0, columnspan=3, sticky="w", pady=(3, 18))
@@ -243,6 +259,7 @@ class Setup:
         self.version = tk.StringVar(value=current.get("version", FOAM_VERSIONS[0]))
         self.bashrc = tk.StringVar(value=current.get("bashrc", "auto"))
         self.mode = tk.StringVar(value=STEPS[0])
+        self.current_profile = current.get("cfdem_profile", "")
         self.desktop = tk.BooleanVar(value=True)
         self.status = tk.StringVar(value="")
         ttk.Label(form, text="Distribuição WSL").grid(row=4, column=0, sticky="w", pady=5)
@@ -334,19 +351,22 @@ class Setup:
         self.run(task)
 
     def start(self):
+        mode = self.mode.get()
         options = Options(Path(self.folder.get().strip()), self.wsl.get().strip() or str(SYSTEM / "wsl.exe"),
                           self.distro.get().strip(), self.version.get(), self.bashrc.get().strip(),
-                          self.mode.get() == STEPS[0], self.desktop.get())
+                          mode != STEPS[2], self.desktop.get())
         if not options.destination.is_absolute() or not options.destination.drive.rstrip(":").isalpha():
-            messagebox.showerror("Instalar FoamStudio", "Escolha uma pasta absoluta em um disco local.", parent=self.root)
+            messagebox.showerror("Instalar FoamLSN", "Escolha uma pasta absoluta em um disco local.", parent=self.root)
             return
         self.status.set("Preparando a instalação…")
 
         def task():
             status = lambda value: self.events.put(("status", value))
             distro = provision(self.payload, options, status) if options.provision else options.distro
-            status("Copiando FoamStudio e criando atalhos…")
-            return "installed", install(self.payload, options, distro)
+            profile = (provision_cfdem(self.payload, options, distro, status) if mode == STEPS[0]
+                       else self.current_profile)
+            status("Copiando FoamLSN e criando atalhos…")
+            return "installed", install(self.payload, options, distro, cfdem_profile=profile)
 
         self.run(task)
 
@@ -369,9 +389,9 @@ class Setup:
                                 "Sem uma distribuição WSL, o instalador usa Ubuntu 24.04.")
             if event == "error":
                 self.status.set("A instalação precisa de atenção. Revise a configuração e tente novamente.")
-                messagebox.showerror("Instalar FoamStudio", data[-1700:], parent=self.root)
+                messagebox.showerror("Instalar FoamLSN", data[-1700:], parent=self.root)
             if event == "installed":
-                if messagebox.askyesno("Instalação concluída", "Abrir o FoamStudio agora?", parent=self.root):
+                if messagebox.askyesno("Instalação concluída", "Abrir o FoamLSN agora?", parent=self.root):
                     os.startfile(data)
                 self.root.destroy()
                 return
@@ -387,6 +407,8 @@ def main():
     if args.smoke_test:
         root.withdraw()
         assert (payload / "install_openfoam.sh").is_file()
+        assert (payload / "install_cfdem.sh").is_file()
+        assert (payload / "cfdem-profile.sh").is_file()
         assert (payload / "uninstall.ps1").is_file()
         Setup(root, payload)
         root.update()

@@ -1,13 +1,14 @@
-"""Run an explicitly selected Python geometry script in a separate process."""
+"""Run explicitly selected Python geometry and particle scripts in a separate process."""
 
 import runpy
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .backend import Cancelled
-from .project import Project, mesh_methods
+from .project import DemSettings, Project, mesh_methods
 
 
 TEMPLATE = '''"""Exemplo: canal 2D com obstáculo circular."""
@@ -27,18 +28,43 @@ def build(project):
 '''
 
 
+PARTICLE_TEMPLATE = '''"""Exemplo de posições iniciais DEM. Coordenadas em metros."""
+
+
+def particles(project):
+    # Linha de partículas no interior de uma caixa que começa na origem.
+    box = project.geometry
+    count = project.dem.particles if project.dem else 1
+    xs = (box.length * (0.2 + 0.6 * (i + 0.5) / count) for i in range(count))
+    if box.planar:
+        return [(x, box.height / 2) for x in xs]
+    return [(x, box.height / 2, box.depth / 2) for x in xs]
+'''
+
+
 def run_geometry_script(script, project, emit, cancel, *, workspace):
+    return run_project_script(script, project, emit, cancel, workspace=workspace)
+
+
+def run_particle_script(script, project, emit, cancel, *, workspace):
+    return run_project_script(script, project, emit, cancel, workspace=workspace, mode="particles")
+
+
+def run_project_script(script, project, emit, cancel, *, workspace, mode="geometry"):
     if cancel.is_set():
         raise Cancelled("Script cancelado.")
     with TemporaryDirectory(dir=workspace, prefix=".foamstudio-geometry-") as directory:
-        scratch = Path(directory)
+        scratch = Path(directory).resolve()
         source, result = scratch / "input.json", scratch / "output.json"
         project.save(source)
         command = [sys.executable, "-X", "utf8", "-m", "foamstudio.geometry_script",
                    str(script.resolve()), str(source), str(result)]
+        if mode != "geometry":
+            command.append(mode)
         logfile = scratch / "python.log"
         with logfile.open("wb") as log:
             with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                  cwd=Path(__file__).resolve().parents[1],
                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as process:
                 while process.poll() is None:
                     if cancel.wait(.1):
@@ -52,12 +78,24 @@ def run_geometry_script(script, project, emit, cancel, *, workspace):
         return Project.load(result)
 
 
-def _main(script, source, destination):
+def _main(script, source, destination, mode="geometry"):
     sys.path.append(str(Path(script).parent))
-    builder = runpy.run_path(script).get("build")
+    code = runpy.run_path(script)
+    project = Project.load(Path(source))
+    if mode == "particles":
+        builder = code.get("particles")
+        if not callable(builder):
+            raise ValueError("Defina a função particles(project) no script.")
+        points = tuple(builder(project))
+        if not points:
+            raise ValueError("O script deve gerar ao menos uma posição DEM.")
+        dem = replace(project.dem or DemSettings(), positions_m=points, use_positions=True)
+        replace(project, dem=dem).save(Path(destination))
+        return
+    builder = code.get("build")
     if not callable(builder):
         raise ValueError("Defina a função build(project) no script.")
-    result = builder(Project.load(Path(source)))
+    result = builder(project)
     if not isinstance(result, Project):
         raise TypeError("O script deve retornar um objeto Project.")
     if result.mesh.method not in mesh_methods(result.geometry.planar):

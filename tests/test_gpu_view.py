@@ -4,12 +4,42 @@ import os
 import tkinter as tk
 import unittest
 from dataclasses import replace
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, call, patch
 
 from foamstudio.geometry import Solid
+from foamstudio.gpu_view import OpenGLView, try_gpu
 from foamstudio.project import Box,Project
 from foamstudio.viewport import Viewport
 from foamstudio.volume_view import Surface,VolumeView
+
+
+class RendererSelectionTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "WGL is only available on Windows")
+    def test_default_initializes_opengl_once_for_each_view(self):
+        canvas = SimpleNamespace()
+        with patch.dict(os.environ), patch("foamstudio.gpu_view.OpenGLView") as opengl:
+            os.environ.pop("FOAMLSN_RENDERER", None)
+            self.assertIs(try_gpu(canvas), opengl.return_value)
+            self.assertIs(try_gpu(canvas), opengl.return_value)
+        opengl.assert_called_once_with(canvas)
+
+    def test_edges_only_scene_clears_old_triangles_without_submitting_empty_arrays(self):
+        view = OpenGLView.__new__(OpenGLView)
+        view.scene_key = None
+        view.normal_list, view.pick_list = 7, 8
+        view.glDeleteLists = Mock()
+        view.glEnableClientState = Mock()
+        view.glDrawArrays = Mock()
+        surface = Surface((), (), ())
+
+        view._compile(surface, b"")
+        view._compile(surface, b"")
+
+        self.assertEqual(view.glDeleteLists.call_args_list, [call(7, 1), call(8, 1)])
+        self.assertEqual((view.normal_list, view.pick_list), (0, 0))
+        view.glEnableClientState.assert_not_called()
+        view.glDrawArrays.assert_not_called()
 
 
 class GPUViewTests(unittest.TestCase):
@@ -48,6 +78,17 @@ class GPUViewTests(unittest.TestCase):
         gpu.frame.event_generate("<ButtonRelease-1>",x=x,y=y)
         self.root.update()
         self.assertEqual(self.picks,[5])
+
+    def test_exposed_gpu_window_presents_again_without_mouse_input(self):
+        gpu = self.gpu()
+        finished = tk.BooleanVar(self.root)
+        self.root.after(60, finished.set, True)
+        self.root.wait_variable(finished)
+        with patch.object(gpu, "present", wraps=gpu.present) as present:
+            gpu.frame.event_generate("<Expose>")
+            self.root.after(60, finished.set, False)
+            self.root.wait_variable(finished)
+            present.assert_called()
 
     def test_cpu_mode_still_renders_without_an_opengl_child(self):
         with patch.dict(os.environ,{"FOAMLSN_RENDERER":"cpu"}):

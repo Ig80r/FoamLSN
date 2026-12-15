@@ -197,10 +197,12 @@ def export_geometry(project, destination, executable, emit, cancel):
     emit(f"Geometria exportada em {destination}\n")
 
 
-def mesh_triangles(source):
-    mesh = VolumeMesh(source)
+def mesh_triangles(source, *, only=None):
+    mesh = source if isinstance(source, VolumeMesh) else VolumeMesh(source)
     # Preserve each OpenFOAM boundary face's outward winding after ear-clipping.
-    for span in mesh.patches.values():
+    for name, span in mesh.patches.items():
+        if only is not None and name not in only:
+            continue
         for index in span:
             face = mesh.faces[index]
             polygon = [mesh.points[i] for i in face]

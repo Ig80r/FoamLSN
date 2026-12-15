@@ -91,6 +91,11 @@ class OpenFoam:
                        args[1], "-case", self._path(case)]
         else:
             command = self._command("run", args[0], "-case", self._path(case), *args[1:])
+        return self.run_command(command, log, cancel)
+
+    def run_command(self, command, log, cancel):
+        if cancel.is_set():
+            raise Cancelled("Execução cancelada.")
         with subprocess.Popen(command, stdin=subprocess.PIPE, **self._options()) as process:
             finished = threading.Event()
 

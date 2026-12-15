@@ -267,6 +267,13 @@ class VolumeMesh:
         return tuple(paths)
 
 
+def draw_particle(canvas, x, y, radius):
+    canvas.create_oval(x - radius, y - radius, x + radius, y + radius,
+                       fill="#ffb14a", outline="#29241a", tags="particle")
+    canvas.create_oval(x - .5 * radius, y - .6 * radius, x, y - .1 * radius,
+                       fill="#ffe5a1", outline="", tags="particle-highlight")
+
+
 class VolumeView(tk.Canvas):
     def __init__(self, parent, picked=None, moved=None):
         super().__init__(parent, highlightthickness=0, height=270)
@@ -289,6 +296,9 @@ class VolumeView(tk.Canvas):
         self.caption = ""
         self.legend = None
         self.polylines = ()
+        self.markers = ()
+        self.marker_radius = 0.0
+        self.markers_only = False
         self.context_lines = ()
         self.bind("<Configure>", self.schedule)
         self.bind("<Map>", self.schedule)
@@ -338,6 +348,11 @@ class VolumeView(tk.Canvas):
         self.press = self.drag = event.x, event.y
 
     def _orbit(self, event):
+        if event.state & 1:
+            return self._pan(event)
+        if self.drag is None:
+            self._begin(event)
+            return
         self.interacting = True
         dx, dy = event.x - self.drag[0], event.y - self.drag[1]
         self.angle += dx * .012
@@ -346,6 +361,9 @@ class VolumeView(tk.Canvas):
         self.schedule()
 
     def _pan(self, event):
+        if self.drag is None:
+            self._begin(event)
+            return
         self.interacting = True
         self.camera.pan(event.x - self.drag[0], event.y - self.drag[1])
         self.drag = event.x, event.y
@@ -378,6 +396,7 @@ class VolumeView(tk.Canvas):
 
     def _end(self, event):
         self.interacting = False
+        self.drag = None
         self.schedule()
         if self.picked and self.press and math.dist(self.press, (event.x, event.y)) < 5:
             index = self.at(event.x, event.y)
@@ -413,9 +432,9 @@ class VolumeView(tk.Canvas):
         self.configure(background=bg)
         width, height = self.winfo_width(), self.winfo_height()
         active_gpu=None
-        if getattr(self,"gpu",None) and (self.polylines or not self.surface or not self.surface.triangles):
+        if getattr(self,"gpu",None) and (self.markers_only or self.polylines or not self.surface or not self.surface.triangles):
             self.gpu.hide()
-        if (self.polylines or (self.surface and self.surface.triangles)) and min(width, height) > 8:
+        if self.bounds and (self.markers_only or self.polylines or (self.surface and self.surface.triangles)) and min(width, height) > 8:
             low, high = self.bounds
             cx, cy, cz = ((a + b) / 2 for a, b in zip(low, high))
             a, b = math.cos(self.angle), math.sin(self.angle)
@@ -434,14 +453,20 @@ class VolumeView(tk.Canvas):
                 q = -b*x + a*y
                 return ox + a*x + b*y, oy - q*d - z*c, z*d - q*c
 
-            gpu=try_gpu(self) if not self.polylines else None
+            gpu=try_gpu(self) if not self.polylines and not self.markers_only else None
             if gpu:
                 active_gpu=gpu
                 gpu.render(self.surface,self.colors,width,height,self.bounds,self.angle,self.elevation,
                            scale,(ox,oy),bytes.fromhex(bg[1:]),
                            wire=self.wire and not self.surface.outlines,shaded=self.shaded)
-            projected = [project(p) for p in self.surface.points] if self.surface and not gpu else []
-            if self.polylines:
+            projected = [project(p) for p in self.surface.points] if self.surface and not gpu and not self.markers_only else []
+            if self.markers_only:
+                for corner in product(*zip(low, high)):
+                    for axis in range(3):
+                        if corner[axis] == low[axis]:
+                            end = tuple(high[i] if i == axis else corner[i] for i in range(3))
+                            self.create_line(*project(corner)[:2], *project(end)[:2], fill="#75897c")
+            elif self.polylines:
                 for axis, color in enumerate(("#efa676", "#89c48e", "#7bb6d9")):
                     high_axis = tuple(high[k] if k == axis else low[k] for k in range(3))
                     self.create_line(*project(low)[:2], *project(high_axis)[:2], fill=color, arrow="last")
@@ -480,12 +505,16 @@ class VolumeView(tk.Canvas):
                                         fill="#" + color.hex(),
                                         outline=bg if self.wire and not self.surface.outlines else "",
                                         tags=f"cell:{group}")
-            if self.surface and self.wire and not active_gpu:
+            if self.surface and self.wire and not active_gpu and not self.markers_only:
                 for start, end in self.surface.outlines:
                     self.create_line(*project(start)[:2], *project(end)[:2], fill="#364b44")
-        if not active_gpu and self.context_lines and self.bounds and self.surface and self.surface.triangles:
-            for start,end in self.context_lines:
-                self.create_line(*project(start)[:2],*project(end)[:2],fill="#678b72",width=1)
+            if not active_gpu and self.context_lines and self.surface and self.surface.triangles:
+                for start,end in self.context_lines:
+                    self.create_line(*project(start)[:2],*project(end)[:2],fill="#678b72",width=1)
+            radius = max(3.5, self.marker_radius * scale)
+            for x, y, _ in sorted((project(point) for point in self.markers), key=lambda point: point[2]):
+                if -radius <= x <= width + radius and -radius <= y <= height + radius:
+                    draw_particle(self, x, y, radius)
         self.create_text(12, 12, text=self.caption, anchor="nw", fill=fg)
         if self.legend and min(width, height) > 100:
             palette, low, high, unit = self.legend

@@ -26,7 +26,8 @@ def bind(lib,name,result,args):
 
 
 def try_gpu(canvas):
-    if os.name != "nt" or os.environ.get("FOAMLSN_RENDERER", "auto").lower()=="cpu":
+    renderer = os.environ.get("FOAMLSN_RENDERER", "auto").strip().lower()
+    if os.name != "nt" or renderer not in ("opengl", "auto"):
         return None
     if not getattr(canvas,"_gpu_attempted",False):
         canvas._gpu_attempted=True
@@ -49,6 +50,10 @@ class OpenGLView:
         self.rgb_cache={}
         self.line_cache={};self.clip=None
         self.scene_key=None;self.scene=None;self.normal_list=self.pick_list=self.font_list=0
+        # Tk can paint over the first swap as the native child becomes
+        # visible. Request another frame after the map or paint event.
+        for sequence in ("<Map>", "<Expose>", "<Configure>"):
+            self.frame.bind(sequence, lambda _: owner.schedule())
         self.frame.place(x=0,y=0,relwidth=1,relheight=1)
         self.frame.update_idletasks()
         try:
@@ -62,7 +67,6 @@ class OpenGLView:
                    "<ButtonPress-3>","<ButtonRelease-3>","<B3-Motion>","<Motion>","<MouseWheel>","<Leave>")
         for sequence in sequences:
             self.frame.bind(sequence,lambda event,s=sequence:self._forward(s,event))
-        self.frame.bind("<Configure>",lambda _:owner.schedule())
 
     def _forward(self,sequence,event):
         values={"x":event.x,"y":event.y,"rootx":event.x_root,"rooty":event.y_root,"state":event.state}
@@ -152,7 +156,13 @@ class OpenGLView:
         self.scene_key=key;self.surface=surface
         for name in ("normal_list","pick_list"):
             value=getattr(self,name)
-            if value:self.glDeleteLists(value,1)
+            if value:
+                self.glDeleteLists(value, 1)
+                setattr(self, name, 0)
+        # A planar preview can contain only edges. Its camera and line pass
+        # still run, but there are no triangle buffers or lists to compile.
+        if not surface.triangles:
+            return
         xyz=array("f");normals=array("f");rgb=bytearray();pick=bytearray()
         for triangle,label in zip(surface.triangles,surface.labels):
             a,b,c=(surface.points[i] for i in triangle)
@@ -205,13 +215,14 @@ class OpenGLView:
         if clip:
             x0,y0,x1,y1=clip
             self.glEnable(0x0c11);self.glScissor(int(x0),height-int(y1),int(x1-x0),int(y1-y0))
-        self.glEnable(0x8037);self.glPolygonOffset(1,1)
-        self.glPolygonMode(0x0408,0x1b02);self.glCallList(self.normal_list)
-        self.glDisable(0x8037)
-        if wire:
-            self.glDisable(0x8037);self.glDisable(0x0b50)
-            self.glPolygonMode(0x0408,0x1b01);self.glCallList(self.normal_list)
-            self.glPolygonMode(0x0408,0x1b02)
+        if self.normal_list:
+            self.glEnable(0x8037);self.glPolygonOffset(1,1)
+            self.glPolygonMode(0x0408,0x1b02);self.glCallList(self.normal_list)
+            self.glDisable(0x8037)
+            if wire:
+                self.glDisable(0x0b50)
+                self.glPolygonMode(0x0408,0x1b01);self.glCallList(self.normal_list)
+                self.glPolygonMode(0x0408,0x1b02)
 
     def world_lines(self,layers):
         """Draw retained world-space edges against the opaque scene depth buffer."""
@@ -238,7 +249,7 @@ class OpenGLView:
         self.glDepthMask(1)
 
     def pick(self,x,y):
-        if self.scene is None:return -1
+        if self.scene is None or not self.pick_list:return -1
         _,_,width,height,bounds,angle,elevation,scale,offset,_,_,_=self.scene
         if not 0<=x<width or not 0<=y<height:return -1
         if self.clip and not (self.clip[0]<=x<self.clip[2] and self.clip[1]<=y<self.clip[3]):return -1
@@ -257,6 +268,8 @@ class OpenGLView:
 
     def present(self):
         """Replay only the small Tk HUD/handle overlay; mesh stays on GPU."""
+        if not self.frame.winfo_ismapped():
+            return
         width,height=self.owner.winfo_width(),self.owner.winfo_height()
         self.glDisable(0x0c11);self.glDisable(0x0b71);self.glDisable(0x0b50)
         self.glMatrixMode(0x1701);self.glLoadIdentity();self.glOrtho(0,width,0,height,-1,1)

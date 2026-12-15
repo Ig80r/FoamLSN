@@ -10,6 +10,7 @@ from pathlib import Path
 
 from . import __version__
 from .backend import DEFAULT_FOAM_RC, FOAM_VERSIONS, Cancelled, OpenFoam
+from .cfdem import prepare_smoke, run_profile, run_smoke
 from .mesh import run_mesh
 from .project import Box, Project, Resolution
 from .simulation import run_simulation
@@ -48,6 +49,16 @@ def main():
     mesh.add_argument("project", type=Path)
     solve = commands.add_parser("simulate", help="Executar o solver selecionado sobre uma malha aprovada.")
     solve.add_argument("project", type=Path)
+    probe = commands.add_parser("cfdem-probe", help="Verificar o ambiente CFD–DEM com OpenFOAM Foundation 6.")
+    probe.add_argument("--env", default=installed.get("cfdem_profile", ""), help="Perfil CFD-DEM no Ubuntu.")
+    prepare = commands.add_parser("cfdem-prepare", help="Criar uma cópia curta do tutorial settlingTestMPI.")
+    prepare.add_argument("tutorial", type=Path, help="Pasta original do tutorial settlingTestMPI.")
+    prepare.add_argument("case", type=Path, help="Nova pasta de destino.")
+    prepare.add_argument("--exchanges", type=int, default=5, help="Número de trocas CFD–DEM.")
+    smoke = commands.add_parser("cfdem-smoke", help="Executar o ensaio curto CFD–DEM.")
+    smoke.add_argument("case", type=Path)
+    smoke.add_argument("--env", default=installed.get("cfdem_profile", ""), help="Perfil CFD-DEM no Ubuntu.")
+    smoke.add_argument("--timeout", type=int, default=60, help="Limite de execução em segundos.")
     args = parser.parse_args()
     backend = OpenFoam(args.distro.strip(), args.bashrc.strip(), args.foam_version,
                        args.gpu_bashrc.strip(), args.wsl_executable.strip())
@@ -57,6 +68,20 @@ def main():
             code, message = backend.probe()
             print(message)
             return code
+        if args.command == "cfdem-prepare":
+            print(prepare_smoke(args.tutorial.resolve(), args.case.resolve(), args.exchanges))
+            return 0
+        if args.command in ("cfdem-probe", "cfdem-smoke"):
+            def emit(line):
+                print(line, end="", flush=True)
+
+            cancel = threading.Event()
+            if args.command == "cfdem-probe":
+                return run_profile(backend, args.env, "probe", Path.cwd(), 15, emit, cancel)
+            case = args.case.resolve()
+            run_smoke(backend, args.env, case, args.timeout, emit, cancel)
+            print(case / "cfdem-result.json")
+            return 0
         if args.command == "new":
             if args.project.exists():
                 raise FileExistsError(f"Já existe um projeto em {args.project}.")
@@ -81,7 +106,8 @@ def main():
         from .ui import launch
 
         workspace = Path(installed["workspace"]) if "workspace" in installed else None
-        return launch(backend, workspace=workspace, smoke_test=args.smoke_test)
+        return launch(backend, workspace=workspace, smoke_test=args.smoke_test,
+                      cfdem_profile=installed.get("cfdem_profile", ""))
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         print(error, file=sys.stderr)
         return 130 if isinstance(error, Cancelled) else 1
