@@ -1,5 +1,24 @@
 # Histórico de mudanças
 
+## 0.22.5 - 2026-12-17
+
+- Publica instaladores atualizados para Windows x64 e Linux x86_64 (`.deb` e `.run`).
+- Inclui a continuidade dos obstáculos nas fronteiras periódicas e os projetos de exemplo.
+- Adiciona o exemplo de meio poroso com círculos nativos editáveis, sem duplicar os grãos físicos.
+- Corrige a importação de scripts Python quando o aplicativo usa seu runtime privado.
+- Registra o commit de origem também no pacote Windows e valida suas bibliotecas com o Python incluído.
+- Mantém as limitações documentadas de O-grid e montagem CAD 3D para obstáculos que atravessam fronteiras.
+
+## Continuidade de obstáculos em fronteiras periódicas - 2026-12-17
+
+- Mostra a parte do obstáculo que atravessa o limite no lado periódico parceiro, incluindo os cantos.
+- Permite selecionar e arrastar qualquer parte sem duplicar o objeto salvo; preserva edição e desfazer.
+- Recorta o fluido no Gmsh 2D e mantém os nomes das paredes e as restrições dos pares periódicos.
+- Ajusta a amostragem das curvas nos cortes para evitar arestas pequenas artificiais e preserva o refino local.
+- Sincroniza as células de borda em cortes cartesianos 2D/3D e inclui imagens na preparação snappy.
+- Preserva os obstáculos periódicos na montagem por formas 2D e aceita aberturas parciais conformes no preparo CFD–DEM.
+- Inclui um projeto de exemplo; O-grid e montagem CAD 3D mantêm suas limitações documentadas.
+
 ## Instaladores Linux 0.22.4 - 2026-12-17
 
 - Adiciona instaladores `.deb` e `.run` para Linux x86_64, testados no Ubuntu 24.04.

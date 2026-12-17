@@ -153,6 +153,14 @@ def build_assembly(project, parts):
     inputs = tuple(part for part in parts if part.role != "guide")
     if not any(part.role == "fluid" for part in inputs):
         raise ValueError("Marque ao menos uma forma como Fluido.")
+    # Keep periodic obstacles editable instead of baking their cut into the
+    # exterior contour, which would discard the pair and its opposite image.
+    original=domain_profile(project)
+    obstacles=tuple(part.shape for part in inputs if part.role=='obstacle')
+    if original.pairs and obstacles:
+        domain=build_assembly(replace(project,solids=()),tuple(part for part in parts if part.role!='obstacle'))
+        if domain.profile.pairs:
+            return replace(domain,parts=parts,solids=obstacles)
     profiles = tuple(part_profile(part.shape) for part in inputs)
     polygons = tuple(profile.samples[0] for profile in profiles)
     groups = {"fluid": [], "obstacle": []}

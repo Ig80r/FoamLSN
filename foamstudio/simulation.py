@@ -357,7 +357,8 @@ def solve_case(case, flow, backend, emit, cancel, log_dir=None, checkpoint=None,
 
 def obstacle_patches(project):
     if project.mesh.method in ("snappy", "snappy2d", "gmsh"):
-        return [f"solid_{index}" for index in range(1, len(project.solids) + 1)]
+        count=len(project.solids) if project.mesh.method=='gmsh' else len(project.meshing_solids)
+        return [f"solid_{index}" for index in range(1, count + 1)]
     return ["obstacles"]
 
 

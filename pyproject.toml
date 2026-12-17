@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "foamstudio"
-version = "0.22.4"
+version = "0.22.5"
 description = "Desktop workspace for OpenFOAM CFD cases"
 requires-python = ">=3.12"
 

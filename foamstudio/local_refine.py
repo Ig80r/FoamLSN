@@ -37,7 +37,7 @@ def segment_distance(a, b, box):
 def cells_near_walls(project, rectangles, cancel=None):
     band = project.mesh.refine_band
     walls = []
-    for solid in project.solids:
+    for solid in project.meshing_solids:
         low, high = solid.bounds(project.geometry)
         polygon = section(solid, count=96) if solid.kind != "circle" else ()
         walls.append((solid, (*low[:2], *high[:2]), tuple(pairwise(polygon + polygon[:1]))))

@@ -3,7 +3,8 @@
 import math
 from itertools import pairwise
 
-from .geometry import FACE_LABELS, ROLE_LABELS
+from .geometry import FACE_LABELS, FACE_NAMES, ROLE_LABELS
+from .periodic_geometry import crosses_periodic, fluid_loops
 from .paths import sample_segment
 from .surfaces import section
 from .viewport import Viewport, inside
@@ -14,6 +15,19 @@ COLORS = {"inlet": "#69bbf4", "outlet": "#ecac70", "wall": "#8b9d92",
 
 
 def planar_boundaries(project):
+    if crosses_periodic(project):
+        specs={name:role for name,role,_ in project.boundary_specs()}
+        for path,names in fluid_loops(project):
+            for a,b,name in zip(path,(*path[1:],path[0]),names):
+                if name.startswith('solid_'):
+                    bits=name.split('_');index=int(bits[1])-1;face=int(bits[3])-1 if len(bits)>2 else 0
+                    key=('solid',index,face);caption=project.solids[index].name
+                elif name.startswith('face_'):
+                    key=('profile',int(name[5:])-1);caption='Domínio · '+name
+                else:
+                    index=FACE_NAMES.index(name);key=('box',index);caption=FACE_LABELS[index]
+                yield key,caption,specs[name],(a,b)
+        return
     if project.profile:
         profile = project.profile
         for i, (a, b) in enumerate(pairwise((*profile.points, profile.points[0]))):

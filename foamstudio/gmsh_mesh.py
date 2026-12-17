@@ -16,6 +16,48 @@ from .project import GMSH_ALGORITHMS
 from .section_mesh import signed_area, split_cell, write_planar
 from .surfaces import section
 from .refinement import size_controls
+from .periodic_geometry import crosses_periodic, fluid_loops, domain_contour
+from .planar import area, inside
+
+
+def wrapped_geometry(project, point, loop, limit_short_edges, wall, bulk):
+    """Build open notches at periodic cuts, keeping their obstacle patch names."""
+    contours=fluid_loops(project)
+    if not contours:raise ValueError('Os obstáculos ocuparam todo o domínio fluido.')
+    groups=defaultdict(list);segments={};positive=[];holes=[]
+    contour=domain_contour(project);epsilon=max(project.geometry.length,project.geometry.height)*1e-12
+    def snap(p):
+        for a,b in zip(contour,(*contour[1:],contour[0])):
+            delta=tuple(y-x for x,y in zip(a,b));length=sum(v*v for v in delta)
+            t=sum((v-x)*d for v,x,d in zip(p,a,delta))/length
+            q=tuple(x+min(1,max(0,t))*d for x,d in zip(a,delta))
+            if math.dist(p,q)<=epsilon:return q
+        return p
+    for i,(path,names) in enumerate(contours,1):
+        path=tuple(map(snap,path))
+        tags=loop([point(x,y) for x,y in path])
+        for tag,name,a,b in zip(tags,names,path,(*path[1:],path[0])):
+            groups[name].append(tag);segments[tag]=(a,b)
+            limit_short_edges((a,b),(tag,),wall if name.startswith('solid_') else bulk)
+        (positive if area(path)>0 else holes).append((i,path))
+    surfaces=[]
+    for tag,(_,path) in enumerate(positive,1):
+        rings=[positive[tag-1][0],*(i for i,hole in holes if inside(hole[0],path))]
+        surfaces.append(f'Plane Surface({tag}) = {{{", ".join(map(str,rings))}}};')
+    face_tags={name:tags for name,tags in groups.items() if not name.startswith('solid_')}
+    constraints=[];tolerance=max(project.geometry.length,project.geometry.height)*1e-8
+    for a,b,(dx,dy) in project.periodic_translations():
+        unused=set(face_tags.get(b,()))
+        for master in face_tags.get(a,()):
+            target=[(p[0]+dx,p[1]+dy) for p in segments[master]]
+            slave=next((tag for tag in unused if all(any(math.dist(p,q)<=tolerance for q in segments[tag]) for p in target)),None)
+            if slave is None:raise ValueError(f'Os recortes dos obstáculos não coincidem no par periódico {a}/{b}.')
+            unused.remove(slave)
+            constraints.append(f'Periodic Curve {{{slave}}} = {{{master}}} Translate {{{dx:.17g}, {dy:.17g}, 0}};')
+        if unused:raise ValueError(f'Os recortes dos obstáculos não coincidem no par periódico {a}/{b}.')
+    return (surfaces,list(range(1,len(positive)+1)),
+            [f'Physical Curve("{name}") = {{{", ".join(map(str,tags))}}};' for name,tags in groups.items()],
+            face_tags,[tag for name,tags in groups.items() if name.startswith('solid_') for tag in tags],constraints)
 
 
 def geometry_script(project):
@@ -58,37 +100,43 @@ def geometry_script(project):
                 _, exponent = math.frexp(length / size)
                 short_edges[math.ldexp(size, exponent - 1)].append(tag)
 
-    contour = project.profile.points if project.profile else ((0, 0), (box.length, 0), (box.length, box.height), (0, box.height))
-    outer = loop([point(x, y) for x, y in contour], handles=project.profile.handles if project.profile else ())
-    if project.profile:
-        limit_short_edges(contour, outer, bulk)
-    face_tags = ({f"face_{i + 1}": tag for i, tag in enumerate(outer)} if project.profile else
-                 dict(zip(FACE_NAMES, (4, 2, 1, 3))))
-    for name, tag in face_tags.items():
-        groups.append(f'Physical Curve("{name}") = {{{tag}}};')
-    solid_curves = []
-    for i, solid in enumerate(project.solids, 1):
-        if solid.kind in ("circle", "ellipse"):
-            b = solid.a if solid.kind == "circle" else solid.b
-            vertices = [point(*solid.rotate_xy(p)) for p in ((solid.x + solid.a, solid.y), (solid.x, solid.y + b),
-                                                           (solid.x - solid.a, solid.y), (solid.x, solid.y - b))]
-            center = point(solid.x, solid.y)
-            is_circle = math.isclose(solid.a, b, rel_tol=1e-13)
-            tags = loop(vertices, "Circle" if is_circle else "Ellipse", center,
-                        None if is_circle else vertices[0 if solid.a >= b else 1], hole=True)
-        else:
-            vertices = section(solid)
-            tags = loop([point(x, y) for x, y in vertices], hole=True)
-            limit_short_edges(vertices, tags, wall)
-        names = solid.groups(i)
-        if len(names) > 1:
-            groups.extend(f'Physical Curve("{name}") = {{{tag}}};' for name, tag in zip(names, tags))
-        else:
-            groups.append(f'Physical Curve("solid_{i}") = {{{", ".join(map(str, tags))}}};')
-        solid_curves.extend(tags)
+    wrapped=crosses_periodic(project)
+    if wrapped:
+        surfaces,fluid_tags,groups,face_tags,solid_curves,constraints=wrapped_geometry(project,point,loop,limit_short_edges,wall,bulk)
+    if not wrapped:
+        contour = project.profile.points if project.profile else ((0, 0), (box.length, 0), (box.length, box.height), (0, box.height))
+        outer = loop([point(x, y) for x, y in contour], handles=project.profile.handles if project.profile else ())
+        if project.profile:
+            limit_short_edges(contour, outer, bulk)
+        face_tags = ({f"face_{i + 1}": tag for i, tag in enumerate(outer)} if project.profile else
+                     dict(zip(FACE_NAMES, (4, 2, 1, 3))))
+        for name, tag in face_tags.items():
+            groups.append(f'Physical Curve("{name}") = {{{tag}}};')
+        solid_curves = []
+        for i, solid in enumerate(project.solids, 1):
+            if solid.kind in ("circle", "ellipse"):
+                b = solid.a if solid.kind == "circle" else solid.b
+                vertices = [point(*solid.rotate_xy(p)) for p in ((solid.x + solid.a, solid.y), (solid.x, solid.y + b),
+                                                               (solid.x - solid.a, solid.y), (solid.x, solid.y - b))]
+                center = point(solid.x, solid.y)
+                is_circle = math.isclose(solid.a, b, rel_tol=1e-13)
+                tags = loop(vertices, "Circle" if is_circle else "Ellipse", center,
+                            None if is_circle else vertices[0 if solid.a >= b else 1], hole=True)
+            else:
+                vertices = section(solid)
+                tags = loop([point(x, y) for x, y in vertices], hole=True)
+                limit_short_edges(vertices, tags, wall)
+            names = solid.groups(i)
+            if len(names) > 1:
+                groups.extend(f'Physical Curve("{name}") = {{{tag}}};' for name, tag in zip(names, tags))
+            else:
+                groups.append(f'Physical Curve("solid_{i}") = {{{", ".join(map(str, tags))}}};')
+            solid_curves.extend(tags)
+        surfaces=[f"Plane Surface(1) = {{{', '.join(map(str, range(1, len(loops) + 1)))}}};"]
+        fluid_tags=[1]
     controls = [
-        f"Plane Surface(1) = {{{', '.join(map(str, range(1, len(loops) + 1)))}}};",
-        'Physical Surface("fluid") = {1};',
+        *surfaces,
+        f'Physical Surface("fluid") = {{{", ".join(map(str,fluid_tags))}}};',
         f"Mesh.Algorithm = {GMSH_ALGORITHMS[mesh.gmsh_algorithm][1]};",
         "Mesh.AlgorithmSwitchOnFailure = 0;",
         # Installed Gmsh preferences must not silently subdivide/recombine this case.
@@ -99,8 +147,11 @@ def geometry_script(project):
         f"Mesh.MeshSizeMax = {bulk:.17g};",
         f"Mesh.MeshSizeMin = {min(short_edges, default=wall if solid_curves else bulk):.17g};",
     ]
-    for a, b, (dx, dy) in project.periodic_translations():
-        controls.append(f"Periodic Curve {{{face_tags[b]}}} = {{{face_tags[a]}}} Translate {{{dx:.17g}, {dy:.17g}, 0}};")
+    if wrapped:
+        controls.extend(constraints)
+    else:
+        for a, b, (dx, dy) in project.periodic_translations():
+            controls.append(f"Periodic Curve {{{face_tags[b]}}} = {{{face_tags[a]}}} Translate {{{dx:.17g}, {dy:.17g}, 0}};")
     fields = []
     if solid_curves and mesh.refine_obstacles:
         controls.extend(("Field[1] = Distance;", f"Field[1].CurvesList = {{{', '.join(map(str, solid_curves))}}};",
@@ -124,7 +175,8 @@ def geometry_script(project):
         ))
         fields.append(threshold)
     roles = {name:role for name,role,_ in project.boundary_specs()}
-    walls = [tag for name,tag in face_tags.items() if roles.get(name) in ('wall','slip')]
+    walls = [tag for name,tags in face_tags.items() if roles.get(name) in ('wall','slip')
+             for tag in (tags if wrapped else (tags,))]
     additional,extra_tags,minimum = size_controls(project,bulk,walls,start=max(1000,max(fields,default=0)+1))
     controls.extend(additional)
     fields.extend(extra_tags)
@@ -137,7 +189,7 @@ def geometry_script(project):
     elif fields:
         controls.append(f"Background Field = {fields[0]};")
     if mesh.gmsh_quads:
-        controls.append("Recombine Surface {1};")
+        controls.append(f'Recombine Surface {{{", ".join(map(str,fluid_tags))}}};')
     return "\n".join(points + curves + loops + groups + controls) + "\n"
 
 
@@ -180,8 +232,10 @@ def read_msh(path, project):
     types = {name: role for name, role, _ in project.boundary_specs()}
     tolerance = 1e-8 * max(project.geometry.length, project.geometry.height)
     for a, b, shift in project.periodic_translations():
-        spans = [sorted(tuple(sorted((xy[p][0] - dx, xy[p][1] - dy) for p in edge))
+        key=lambda p:tuple(round(v/tolerance) for v in p)
+        spans = [sorted((tuple(sorted(((xy[p][0] - dx, xy[p][1] - dy) for p in edge),key=key))
                         for edge, name in destinations.items() if name == patch)
+                        ,key=lambda edge:tuple(map(key,edge)))
                  for patch, (dx, dy) in ((a, (0, 0)), (b, shift))]
         if len(spans[0]) != len(spans[1]) or any(max(math.dist(p, q), math.dist(r, s)) > tolerance
                                                  for (p, r), (q, s) in zip(*spans)):

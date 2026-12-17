@@ -17,20 +17,28 @@ from .raster import PlanarRaster
 from .surfaces import section, triangles
 from .volume_view import Surface, rasterize_surface
 from .gpu_view import try_gpu
+from .periodic_geometry import box_axes, clip_polygon, clip_segment, image_rows, planar_pieces, solid_images
 
 
 @lru_cache(maxsize=32)
-def preview_triangles(solid, geometry):
-    return tuple(triangles(solid, geometry, samples=32, stacks=16))
+def preview_triangles(solid, geometry, clip_bounds=None):
+    raw=triangles(solid,geometry,samples=32,stacks=16)
+    if clip_bounds is None:return tuple(raw)
+    result=[]
+    for triangle in raw:
+        path=clip_polygon(triangle,*clip_bounds)
+        result.extend((path[0],path[i],path[i+1]) for i in range(1,len(path)-1)
+                      if math.dist(path[0],path[i])>1e-14 and math.dist(path[i],path[i+1])>1e-14)
+    return tuple(result)
 
 
 @lru_cache(maxsize=8)
-def preview_surface(shapes, geometry, hidden):
+def preview_surface(shapes, geometry, hidden, clip_bounds=None):
     points, faces, labels, indices = [], [], [], {}
     for index, shape in enumerate(shapes):
         if index in hidden:
             continue
-        for triangle in preview_triangles(shape, geometry):
+        for triangle in preview_triangles(shape, geometry,clip_bounds):
             face = []
             for point in triangle:
                 if point not in indices:
@@ -68,6 +76,8 @@ class Viewport(tk.Canvas):
         self.on_select, self.on_transform, self.on_release = on_select, on_transform, on_release
         self.manipulation_enabled = False
         self.objects = {}
+        self.object_hits = []
+        self.scene_periodic = frozenset()
         self.handle = None
         self.rotation_handle = None
         self.axis_handles = {}
@@ -176,17 +186,19 @@ class Viewport(tk.Canvas):
         rotate = self.rotation_handle is not None and math.dist(self.drag, self.rotation_handle) <= 12
         axis = next((a for a, (point, _) in self.axis_handles.items() if math.dist(self.drag, point) <= 11), None)
         if not (resize or rotate or axis is not None):
-            hits = [i for i, (polygon, _) in reversed(self.objects.items()) if inside(self.drag, polygon)]
+            hits = [row for row in reversed(self.object_hits) if inside(self.drag, row[1])]
             def hit_order(i):
                 shape = self.shape_at(i)
                 depth = (shape.z*math.sin(self.elevation) -
                          (shape.y*math.cos(self.angle)-shape.x*math.sin(self.angle))*math.cos(self.elevation))
                 return i in self.scene_wire, -depth
-            index = min(hits, key=hit_order, default=None)
+            hit = min(hits, key=lambda row:hit_order(row[0]), default=None)
+            index = hit[0] if hit else None
         self.on_select(index)
         if index is not None:
             solid = self.shape_at(index)
-            self.transform = (index, solid, self.objects[index][1], resize, bool(getattr(event, "state", 0) & 1), rotate, axis)
+            centre=hit[2] if not (resize or rotate or axis is not None) and hit else self.objects[index][1]
+            self.transform = (index, solid, centre, resize, bool(getattr(event, "state", 0) & 1), rotate, axis)
 
     def shape_at(self,index):
         if self.scene_shapes is not None:
@@ -338,6 +350,7 @@ class Viewport(tk.Canvas):
         self.configure(background=background)
         self.delete("all")
         self.objects.clear()
+        self.object_hits.clear()
         active_gpu=None
         if getattr(self,"gpu",None) and not self.project:
             self.gpu.hide()
@@ -485,15 +498,23 @@ class Viewport(tk.Canvas):
             shapes+=tuple((region.shape,'#f26b73' if region.enabled else '#876466') for region in project.refinement_regions)
         for a,b in self.context_edges:
             self.create_line(*self.project_point(a),*self.project_point(b),fill=border,width=2)
-        indexed = tuple(enumerate(shapes))
+        periodic=(self.scene_shapes is None and (any(box_axes(project)) or bool(project.profile and project.profile.pairs))) or bool(self.scene_periodic)
+        if self.scene_shapes is not None:
+            indexed=tuple((i,(image,color)) for i,(solid,color) in enumerate(shapes)
+                          for image in (solid_images(project,solid) if i in self.scene_periodic else (solid,)))
+        else:
+            indexed = (tuple((i,(image,shapes[i][1])) for i,image in image_rows(project))+
+                       tuple(enumerate(shapes[len(project.solids):],len(project.solids)))) if periodic else tuple(enumerate(shapes))
+        clip_bounds=((0,0,0),(geometry.length,geometry.height,geometry.depth)) if periodic and not geometry.planar else None
         if not geometry.planar:
             def depth(point):
                 x, y, z = point
                 return z * elevation_sin - (y * azimuth_cos - x * azimuth_sin) * elevation_cos
 
             indexed = tuple(sorted(indexed, key=lambda row: depth((row[1][0].x, row[1][0].y, row[1][0].z))))
-            surface = preview_surface(tuple(s for s, _ in shapes), geometry,
-                                      frozenset(range(len(shapes))) if self.display_mode == "wire" else frozenset(self.scene_wire))
+            surface = preview_surface(tuple(s for _,(s,_) in indexed), geometry,
+                                      frozenset(j for j,(i,_) in enumerate(indexed) if self.display_mode=='wire' or i in self.scene_wire),clip_bounds)
+            surface=Surface(surface.points,surface.triangles,tuple(indexed[i][0] for i in surface.labels))
             colors = b"".join(bytes.fromhex(("#eda56b" if i == self.selected_solid else color)[1:])
                               for i, (_, color) in enumerate(shapes))
             gpu=try_gpu(self)
@@ -517,7 +538,7 @@ class Viewport(tk.Canvas):
                     continue
                 selected = index == self.selected_solid
                 rgb = bytes.fromhex(("#eda56b" if selected else color)[1:])
-                for triangle in preview_triangles(solid, geometry):
+                for triangle in preview_triangles(solid, geometry,clip_bounds):
                     a, b, c = triangle
                     first, second = (tuple(v-u for u, v in zip(a, p)) for p in (b, c))
                     outward = tuple(first[(i+1)%3]*second[(i+2)%3]-first[(i+2)%3]*second[(i+1)%3] for i in range(3))
@@ -533,9 +554,21 @@ class Viewport(tk.Canvas):
             shade = color if region else "#f4c166" if self.dark and index == self.selected_solid else (
                 "#9b580e" if index == self.selected_solid else color
             )
-            points, centre = self._draw_solid(solid, geometry, maximum, screen, shade,
-                                              geometry.planar or self.display_mode in ("wire", "edges") or index in self.scene_wire or index == self.selected_solid)
-            self.objects[index] = (points, centre)
+            if periodic and geometry.planar and not region and (self.scene_shapes is None or index in self.scene_periodic):
+                centre=self.project_point((solid.x,solid.y,0))
+                pieces=planar_pieces(project,solid)
+                for piece in pieces:
+                    path=tuple(self.project_point((*p,0)) for p in piece)
+                    self.create_polygon(*(v for p in path for v in p),fill='',outline=shade,width=2,tags='world')
+                    self.world_paths.setdefault((shade,2),[]).append(tuple((*p,0) for p in (*piece,piece[0])))
+                    self.object_hits.append((index,path,centre))
+                points=tuple(self.project_point((*p,0)) for p in section(solid))
+            else:
+                points, centre = self._draw_solid(solid, geometry, maximum, screen, shade,
+                                                  geometry.planar or self.display_mode in ("wire", "edges") or index in self.scene_wire or index == self.selected_solid,
+                                                  clip_bounds=clip_bounds)
+                self.object_hits.append((index,points,centre))
+            self.objects.setdefault(index,(points, centre))
             if region:
                 spec=project.refinement_regions[index-len(project.solids)]
                 self.create_line(*(v for p in (*points,points[0]) for v in p),fill=shade,width=3 if index==self.selected_solid else 2,dash=(6,3))
@@ -587,6 +620,7 @@ class Viewport(tk.Canvas):
                       f"Faixa de {project.mesh.refine_band:g} m · células de base selecionadas em destaque")
         if gmsh:
             footer = f"{self.fitted_count} células · 1 camada em Z" if generated else "Geometria pronta para malhar"
+        if periodic:footer+=' · Obstáculos continuam no lado periódico oposto'
         hints = "Roda: zoom · Botão direito: mover vista"
         if self.on_select:
             hints += " · Alças X/Y: dimensão · Canto: proporcional"
@@ -615,11 +649,14 @@ class Viewport(tk.Canvas):
             active_gpu.world_lines(layers)
             active_gpu.present()
 
-    def _draw_solid(self, solid, geometry, length_scale, screen, shade, wire=True):
+    def _draw_solid(self, solid, geometry, length_scale, screen, shade, wire=True,clip_bounds=None):
         def project(point):
             return screen(tuple(value / length_scale for value in point))
 
         def outline(points, closed=True):
+            if clip_bounds:
+                points=clip_polygon(points,*clip_bounds) if closed else clip_segment(*points,*clip_bounds)
+                if len(points)<2:return
             if not wire:
                 return
             path = [project(point) for point in points]
@@ -656,6 +693,8 @@ class Viewport(tk.Canvas):
             for a, b in zip(base[::spacing], top[::spacing]):
                 outline((a, b), closed=False)
             points = [*base, *top]
+        if clip_bounds:
+            points=[p for triangle in preview_triangles(solid,geometry,clip_bounds) for p in triangle]
         return convex_outline(project(p) for p in points), centre
 
     def _draw_path(self, project, border):

@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="500" viewBox="0 0 1200 500">
+<rect width="1200" height="500" fill="#10231b"/>
+<style>text{font-family:Segoe UI,Arial,sans-serif;fill:#e1f5e8} .label{font-size:19px;text-anchor:middle}</style>
+<defs><clipPath id="channel"><rect x="70" y="70" width="1060" height="302.85714285714283"/></clipPath><marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0,0 L0,6 L9,3 Z" fill="#5fe09b"/></marker></defs>
+<text x="600" y="30" text-anchor="middle" font-size="23" font-weight="600">Meio poroso 2D · periodicidade em Y</text>
+<rect x="70" y="70" width="1060" height="302.85714285714283" fill="#cde7d9"/>
+<rect x="221.42857142857142" y="70" width="605.7142857142857" height="302.85714285714283" fill="#abd3b9"/>
+<g clip-path="url(#channel)">
+<circle data-grain="1" cx="429.64286" cy="372.85714" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="1" cx="429.64286" cy="70.00000" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="2" cx="618.92857" cy="372.85714" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="2" cx="618.92857" cy="70.00000" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="3" cx="396.53451" cy="305.25618" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="4" cx="658.56758" cy="167.91387" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="5" cx="746.98768" cy="346.52710" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="6" cx="479.94846" cy="363.83284" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="6" cx="479.94846" cy="60.97570" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="7" cx="364.51228" cy="219.80668" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="8" cx="255.42578" cy="312.63774" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="9" cx="609.39866" cy="207.81772" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="10" cx="699.99801" cy="370.88895" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="10" cx="699.99801" cy="68.03180" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="11" cx="433.57083" cy="325.76907" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="12" cx="783.91742" cy="270.91708" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="13" cx="293.02353" cy="343.56590" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="14" cx="721.61287" cy="190.01440" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="15" cx="698.69070" cy="151.85266" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="16" cx="544.85809" cy="380.99923" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="16" cx="544.85809" cy="78.14208" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="17" cx="455.31059" cy="205.66769" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="18" cx="297.71153" cy="288.67085" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="19" cx="601.33510" cy="262.36511" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="20" cx="337.53945" cy="152.03588" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="21" cx="333.14642" cy="257.93635" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="22" cx="802.26505" cy="179.02864" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="23" cx="556.62503" cy="165.51683" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="24" cx="370.42373" cy="363.13535" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="24" cx="370.42373" cy="60.27821" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="25" cx="738.00876" cy="277.55470" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="26" cx="759.68952" cy="233.89058" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="27" cx="559.13405" cy="293.28397" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="28" cx="302.62218" cy="182.83063" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="29" cx="690.14507" cy="245.00298" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="30" cx="791.79094" cy="112.16386" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="31" cx="246.87672" cy="154.58139" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="32" cx="391.87573" cy="178.73728" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="33" cx="524.61854" cy="318.75114" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="34" cx="586.16523" cy="326.56868" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="35" cx="251.41715" cy="91.47299" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="36" cx="739.34564" cy="120.98130" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="37" cx="288.99607" cy="225.67146" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="38" cx="675.24169" cy="333.97287" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="39" cx="510.24964" cy="206.34520" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="40" cx="390.87144" cy="108.63456" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="41" cx="480.63904" cy="308.71254" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="42" cx="508.76676" cy="135.22955" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="43" cx="799.22239" cy="343.05059" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="44" cx="329.75644" cy="384.73553" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="44" cx="329.75644" cy="81.87839" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="45" cx="419.90062" cy="145.14961" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="46" cx="654.06666" cy="277.85773" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="47" cx="415.98665" cy="249.17243" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="48" cx="667.39129" cy="120.90293" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+<circle data-grain="49" cx="609.54611" cy="136.25513" r="18.92857" fill="#ff9636" stroke="#a75013" stroke-width="1"/>
+</g>
+<rect x="70" y="70" width="1060" height="302.85714285714283" fill="none" stroke="#4dd995" stroke-width="2"/>
+<path d="M221.42857142857142,70 V372.85714285714283" stroke="#307b51" stroke-dasharray="6 6" fill="none"/>
+<path d="M827.1428571428571,70 V372.85714285714283" stroke="#307b51" stroke-dasharray="6 6" fill="none"/>
+<path d="M10,221.42857142857142 H65" stroke="#5fe09b" stroke-width="3" marker-end="url(#arrow)"/>
+<path d="M1135,221.42857142857142 H1185" stroke="#5fe09b" stroke-width="3" marker-end="url(#arrow)"/>
+<text class="label" x="145.71428571428572" y="433">Entrada · 4 mm</text>
+<text class="label" x="524.2857142857142" y="433">Bloco poroso · 16 mm</text>
+<text class="label" x="978.5714285714286" y="433">Saída · 8 mm</text>
+<text x="600" y="395.85714285714283" text-anchor="middle" font-size="16">Bordas superior e inferior periódicas · altura 8 mm</text>
+<text x="600" y="473" text-anchor="middle" font-size="17">49 grãos de 1 mm · 7 com imagens periódicas automáticas · porosidade nominal do bloco 69,934%</text>
+</svg>

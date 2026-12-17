@@ -1379,6 +1379,7 @@ class Studio(GeometryUndo):
                 solids = (*self.solids[:index], candidate, *self.solids[index + 1:])
                 regions=self.refinement_regions
                 updated = replace(self.viewport.project, solids=solids)
+                solids = updated.solids
         except ValueError as error:
             self.geometry_error.set(str(error))
             return
@@ -1598,7 +1599,13 @@ class Studio(GeometryUndo):
                               for key, var in values.items() if key not in ('cell_size','transition')})
                 updated = Solid(**model)
                 if not self.external:
-                    updated.check_domain(self._box())
+                    if refinement:
+                        updated.check_domain(self._box())
+                    else:
+                        from .periodic_geometry import canonical_solid, validate_solid
+                        context=self._input(mesh_only=True,solids=())
+                        updated=canonical_solid(context,updated)
+                        validate_solid(context,updated)
                 if refinement:
                     region=replace(refinement,shape=updated,cell_size=float(values['cell_size'].get().replace(',','.')),
                                    transition=float(values['transition'].get().replace(',','.')))
@@ -1628,7 +1635,7 @@ class Studio(GeometryUndo):
         dialog.bind("<Return>", lambda _: apply())
         dialog.bind("<Escape>", lambda _: dialog.destroy())
 
-    def _input(self, mesh_only=False):
+    def _input(self, mesh_only=False, *, solids=None):
         fields = {key: var.get().strip() for key, (var, _) in self.form.items()}
         planar = fields["mode"] == "2D"
         choice = self._option("method", MESH_METHODS, "uniform")
@@ -1706,7 +1713,7 @@ class Studio(GeometryUndo):
             if str(error).startswith(("could not convert", "invalid literal")):
                 raise ValueError("Preencha os valores numéricos e use inteiros para células e iterações.") from error
             raise
-        return Project(fields["name"], geometry, mesh, flow, self.solids, self.boundary_roles, self.profile,
+        return Project(fields["name"], geometry, mesh, flow, self.solids if solids is None else solids, self.boundary_roles, self.profile,
                        self.parts, self.volume_roles, self.external, self.patch_pairs, self.dem_settings,
                        self.gravity_panel.read(),self.refinement_regions)
 

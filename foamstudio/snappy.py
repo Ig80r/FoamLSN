@@ -65,11 +65,11 @@ def stl_resolution(project, shape):
 def snappy_contents(project):
     mesh, box = project.mesh, project.geometry
     planar = mesh.method == "snappy2d"
-    names = [f"solid_{i}" for i in range(1, len(project.solids) + 1)]
+    names = [f"solid_{i}" for i in range(1, len(project.meshing_solids) + 1)]
     depth = slab_depth(project) if planar else box.depth
     nz = SLAB_LAYERS if planar else mesh.nz
     surfaces = []
-    for name, solid in zip(names, project.solids):
+    for name, solid in zip(names, project.meshing_solids):
         surface = analytic_surface(solid, box, name, depth if planar else None)
         surfaces.append("    " + (surface or f"{name}.stl {{ type triSurfaceMesh; name {name}; }}"))
     levels = "\n".join(

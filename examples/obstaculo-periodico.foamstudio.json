@@ -1,0 +1,99 @@
+{
+  "schema": 1,
+  "name": "Obstáculo periódico",
+  "geometry": {
+    "length": 1,
+    "height": 1,
+    "depth": 0.05,
+    "planar": true
+  },
+  "mesh": {
+    "nx": 32,
+    "ny": 32,
+    "nz": 1,
+    "method": "gmsh",
+    "gx": 1.0,
+    "gy": 1.0,
+    "gz": 1.0,
+    "refinement": 1,
+    "radial_cells": 16,
+    "radial_grading": 3.0,
+    "refine_band": 0.025,
+    "gmsh_algorithm": "delaunay",
+    "gmsh_size": 0.05,
+    "gmsh_wall_size": 0.0,
+    "gmsh_quads": false,
+    "remesh_import": false,
+    "refine_obstacles": true,
+    "refine_outer_walls": false,
+    "outer_wall_size": 0.0,
+    "outer_wall_band": 0.025
+  },
+  "flow": {
+    "inlet_speed": 0.1,
+    "outlet_pressure": 0.0,
+    "viscosity": 0.001,
+    "iterations": 5,
+    "tolerance": 1e-06,
+    "regime": "transient",
+    "delta_t": 0.001,
+    "intensity": 0.05,
+    "turbulent_length": 0.01,
+    "cores": 1,
+    "use_gpu": false,
+    "adaptive": false,
+    "adapt_interval": 5,
+    "adapt_passes": 3,
+    "adapt_threshold": 0.05,
+    "adapt_gradient": 30.0,
+    "outer_correctors": 1,
+    "pressure_correctors": 2,
+    "non_orthogonal": 1,
+    "fluid": "Personalizado",
+    "density": 1000.0,
+    "temperature": 20.0,
+    "rheology": "Newtonian",
+    "rheology_coeffs": [],
+    "max_courant": 0.5,
+    "reconstruction": "all",
+    "reconstruction_frames": 10,
+    "adapt_coarsen_gradient": null,
+    "adapt_refine_percent": 10.0
+  },
+  "solids": [
+    {
+      "kind": "circle",
+      "name": "Obstáculo único",
+      "x": 0.5,
+      "y": 0.96,
+      "z": 0.025,
+      "a": 0.15,
+      "b": 1.0,
+      "c": 1.0,
+      "vertices": [],
+      "edge_roles": [],
+      "angle": 0.0
+    }
+  ],
+  "boundaries": {
+    "faces": [
+      "inlet",
+      "outlet",
+      "cyclic",
+      "cyclic",
+      "wall",
+      "wall"
+    ]
+  },
+  "profile": null,
+  "parts": [],
+  "volume_roles": [],
+  "external": null,
+  "patch_pairs": [],
+  "gravity": {
+    "enabled": false,
+    "axis": "-Y",
+    "acceleration": 9.81
+  },
+  "refinement_regions": []
+}

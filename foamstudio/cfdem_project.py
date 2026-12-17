@@ -13,6 +13,7 @@ from tempfile import TemporaryDirectory
 from .backend import Cancelled
 from .cfdem import run_profile, run_smoke
 from .cfdem_periodic import canonical_position, image_distance, nearby_images, periodic_axes
+from .periodic_geometry import crosses_periodic
 from .cfdem_sizing import COUPLING_LABELS, coupling_regime, dem_sizing
 from .exchange import cross, mesh_triangles, normal, write_triangles
 from .geometry import foam_vector
@@ -188,7 +189,7 @@ def prepare_coupled_project(case, mesh_case, project, tutorial, cancel):
     missing = mesh.patches.keys() - patches.keys()
     if missing:
         raise ValueError("Revise os tipos das fronteiras em Física: " + ", ".join(sorted(missing)))
-    periodic = periodic_axes(mesh,patches)
+    periodic = periodic_axes(mesh,patches,allow_partial=project.profile is not None or crosses_periodic(project))
     diameter = project.dem.diameter_um * 1e-6
     widths = tuple(hi - lo for lo, hi in zip(mesh.low, mesh.high))
     cell_volume = minimum_cell_volume(mesh, mesh_case)

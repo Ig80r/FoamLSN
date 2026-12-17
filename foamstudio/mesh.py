@@ -23,6 +23,32 @@ from .quality import parse_check_mesh
 from .section_mesh import write_section
 from .snappy import SLAB_LAYERS, analytic_surface, slab_depth, snappy_case_project, snappy_contents, stl_resolution
 from .surfaces import write_stl
+from .periodic_geometry import box_axes, crosses_periodic
+from .periodic import order_faces
+
+
+def synchronize_periodic_cut(case,project):
+    """Keep matching fluid faces on the two sides of a Cartesian seam."""
+    from .field_data import read_items, read_topology
+    from .section_mesh import patches
+    mesh=case/'constant/polyMesh'
+    points,faces,owners,_=read_topology(mesh)
+    spans=patches(mesh/'boundary')
+    groups={name:[(owners[i],faces[i]) for i in span] for name,span in spans.items()}
+    pairs=[(a,b,(*shift,0) if len(shift)==2 else shift) for a,b,shift in project.periodic_translations()]
+    order_faces(groups,points,pairs)
+    target=mesh/'sets/fluidCells'
+    cells=set(read_items(target,lambda body:list(map(int,body.split()))))
+    # At corners, removing a cell can propagate to another pair; close the set.
+    changed=True
+    while changed:
+        changed=False
+        for a,b,_ in pairs:
+            for (i,_),(j,_) in zip(groups[a],groups[b]):
+                if (i in cells)!=(j in cells):
+                    cells.discard(i);cells.discard(j);changed=True
+    target.write_text(dictionary_header('fluidCells','cellSet')+f'{len(cells)}\n(\n'+
+                      '\n'.join(map(str,sorted(cells)))+'\n)\n',encoding='ascii')
 
 
 def dictionary_header(name: str, field_class: str = "dictionary") -> str:
@@ -88,7 +114,7 @@ def topo_set_dict(project: Project) -> str:
         "{ name fluidCells; type cellSet; action new; source boxToCell; "
         f"min (0 0 0); max {foam_vector(ends)}; }}"
     ]
-    for index, solid in enumerate(project.solids, 1):
+    for index, solid in enumerate(project.meshing_solids, 1):
         low, high = solid.bounds(box)
         for axis in range(dims):
             ratio = (project.mesh.gx, project.mesh.gy, project.mesh.gz)[axis] if project.mesh.method == "graded" else 1
@@ -98,7 +124,7 @@ def topo_set_dict(project: Project) -> str:
                 log_step = -abs(math.log(ratio)) / (count - 1)
                 larger = ends[axis] * math.expm1(log_step) / math.expm1(count * log_step)
                 first, last = (larger / ratio, larger) if ratio > 1 else (larger, larger * ratio)
-            if low[axis] <= first / 2 or high[axis] >= ends[axis] - last / 2:
+            if not box_axes(project)[axis] and (low[axis] <= first / 2 or high[axis] >= ends[axis] - last / 2):
                 raise ValueError(f"{solid.name} alcança a camada de células externa. Afaste o sólido ou refine a malha.")
         operations.append("{ name fluidCells; type cellSet; action subtract; source "
                           + solid.topo_source(box, index) + " }")
@@ -208,7 +234,7 @@ def prepare_case(case: Path, project: Project) -> None:
         dictionaries["snappyHexMeshDict"] = dictionary_header("snappyHexMeshDict") + snappy_contents(project)
     elif project.solids and project.mesh.method != "ogrid":
         dictionaries["topoSetDict"] = topo_set_dict(project)
-    for index, solid in enumerate(project.solids, 1):
+    for index, solid in enumerate(project.meshing_solids, 1):
         if slab and solid.kind != "circle":
             surfaces = case / "constant" / "triSurface"
             surfaces.mkdir(parents=True, exist_ok=True)
@@ -257,7 +283,7 @@ def run_mesh(project_path: Path, project: Project, backend, emit, cancel, *, gms
     project.save(case / "input.json")
     project = snappy_case_project(project)
     if project.mesh.method == "snappy":
-        write_json(case / "snappy_obstacles.json", [solid.name for solid in project.solids])
+        write_json(case / "snappy_obstacles.json", [solid.name for solid in project.meshing_solids])
     engine = {
         "version": f"v{backend.version}", "distro": backend.distro, "bashrc": backend.bashrc,
     }
@@ -344,7 +370,7 @@ def run_mesh(project_path: Path, project: Project, backend, emit, cancel, *, gms
         if not slab and run_case_command(case, backend, ["snappyHexMesh", "-overwrite"], emit, cancel):
             raise RuntimeError(f"snappyHexMesh falhou. Consulte {case / 'snappyHexMesh.log'}.")
         data = (poly_mesh / "boundary").read_text(encoding="ascii")
-        for index in range(1, len(project.solids) + 1):
+        for index in range(1, len(project.meshing_solids) + 1):
             if not re.search(rf"(?m)^\s*solid_{index}\s*\{{[^{{}}]*\bnFaces\s+[1-9]\d*\s*;", data):
                 raise RuntimeError(f"snappyHexMesh não produziu a parede solid_{index}. Revise a resolução inicial.")
         if project.mesh.method == "snappy2d":
@@ -354,6 +380,8 @@ def run_mesh(project_path: Path, project: Project, backend, emit, cancel, *, gms
                 emit(f"Corrigidas {repaired} células de transição · {original_count} → {count} células.\n")
     elif project.solids and project.mesh.method not in ("ogrid", "gmsh", "gmsh3d"):
         for args in (["topoSet", "-constant"], ["subsetMesh", "fluidCells", "-overwrite", "-patch", "obstacles"]):
+            if args[0]=='subsetMesh' and crosses_periodic(project):
+                synchronize_periodic_cut(case,project)
             if run_case_command(case, backend, args, emit, cancel):
                 raise RuntimeError(f"{args[0]} falhou. Consulte {case / (args[0] + '.log')}.")
         boundary_file = poly_mesh / "boundary"

@@ -28,12 +28,12 @@ campos CFD e a velocidade da partícula estiverem disponíveis no tempo final.
 
 Interface desktop para preparar, simular e analisar casos CFD com OpenFOAM.
 
-Versão atual do código: **0.22.4**. Veja o [histórico de mudanças](CHANGELOG.md).
+Versão atual do código: **0.22.5**. Veja o [histórico de mudanças](CHANGELOG.md).
 O projeto foi importado da versão 0.20.7, distribuída como FoamStudio.
 
 ## Instalação no Linux
 
-Baixe os instaladores em [Releases](https://github.com/Ig80r/FoamLSN/releases/tag/v0.22.4).
+Baixe os instaladores em [Releases](https://github.com/Ig80r/FoamLSN/releases/tag/v0.22.5).
 Os pacotes são para **Linux x86_64**, com **glibc 2.39+**, **Python 3.12+** e
 **Tkinter**. Foram testados no Ubuntu 24.04. O programa funciona nativamente,
 sem WSL; abrir a interface requer uma sessão gráfica.
@@ -41,7 +41,7 @@ sem WSL; abrir a interface requer uma sessão gráfica.
 No Ubuntu/Debian compatível, instale o pacote `.deb` pelo terminal na pasta do download:
 
 ```sh
-sudo apt install ./FoamLSN-0.22.4-Linux-amd64.deb
+sudo apt install ./FoamLSN-0.22.5-Linux-amd64.deb
 foamlsn
 ```
 
@@ -51,7 +51,7 @@ O apt instala as dependências Python/Tkinter. O aplicativo aparece no menu como
 Como alternativa, o instalador `.run` instala somente para o usuário atual:
 
 ```sh
-sh FoamLSN-0.22.4-Linux-x86_64.run --install-deps
+sh FoamLSN-0.22.5-Linux-x86_64.run --install-deps
 ~/.local/bin/foamlsn
 ```
 
@@ -76,7 +76,7 @@ No `.run`, `--with-openfoam` e `--with-cfdem` acionam os mesmos assistentes.
 Para conferir os downloads, mantenha os três arquivos na mesma pasta e execute:
 
 ```sh
-sha256sum -c FoamLSN-0.22.4-Linux-SHA256SUMS.txt
+sha256sum -c FoamLSN-0.22.5-Linux-SHA256SUMS.txt
 ```
 
 ### Gerar os instaladores
@@ -113,6 +113,25 @@ No editor principal, **Editar → Girar objeto 2D** (Ctrl+R) aplica um increment
 elipses, polígonos, fronteiras e a malha usam a mesma transformação.
 
 Abra `examples/objetos-rotacionados.foamstudio.json` para experimentar.
+
+### Obstáculos atravessando fronteiras periódicas
+
+Em **Física → Fronteiras**, escolha **Periódica** no par de lados desejado.
+Depois, em **Geometria**, arraste o obstáculo até atravessar esse limite: a parte
+que sai aparece no lado parceiro. Nos cantos, a continuação considera os dois
+eixos periódicos. Arrastar qualquer uma das partes move o mesmo objeto; editar,
+salvar e desfazer continuam trabalhando com um único obstáculo.
+
+Os recortes são usados também na malha, mantendo as paredes do obstáculo e as
+aberturas periódicas correspondentes. Funciona no Gmsh 2D, inclusive em contornos
+desenhados com pares por translação, na montagem por formas 2D e em caixas
+cartesianas 2D/3D. O-grid exige o obstáculo inteiro no interior: para atravessar
+um limite, escolha Gmsh ou uma opção cartesiana. A montagem CAD 3D ainda não faz
+essa repetição automática.
+
+Abra [obstaculo-periodico.foamstudio.json](examples/obstaculo-periodico.foamstudio.json)
+para experimentar com entrada/saída em X e periodicidade em Y. As fronteiras
+não periódicas continuam limitando a posição do obstáculo.
 
 ### Montagem e visualização 3D
 
@@ -295,7 +314,7 @@ Ajuste os caminhos de `git add` aos arquivos que editou. Abra o programa a parti
 
 ### Instalador para Windows
 
-Abra **FoamLSN-0.22.4-Setup-Windows-x64.exe** e selecione a distribuição WSL que já usa. Para atualizar, selecione a pasta da instalação existente. Mantenha `auto` no campo **OpenFOAM (arquivo bashrc)** para detectar o ambiente de CFD. Para uma instalação personalizada, informe o caminho Linux até o `etc/bashrc`.
+Abra **FoamLSN-0.22.5-Setup-Windows-x64.exe** e selecione a distribuição WSL que já usa. Para atualizar, selecione a pasta da instalação existente. Mantenha `auto` no campo **OpenFOAM (arquivo bashrc)** para detectar o ambiente de CFD. Para uma instalação personalizada, informe o caminho Linux até o `etc/bashrc`.
 
 Deixe **Instalar OpenFOAM e CFD–DEM** selecionado. O instalador reutiliza a distribuição e o perfil CFD–DEM existente, quando encontrados. Em uma instalação nova, ele baixa e compila OpenFOAM Foundation 6, CFDEMcoupling e LIGGGHTS em `~/.local/share/foamlsn/cfdem-6` e registra o perfil no aplicativo. A compilação exige internet e pode demorar. O terminal do Ubuntu pode solicitar a senha do `sudo`. O log da compilação fica em `~/.local/share/foamlsn/cfdem-6/install.log`. A desinstalação pelo Windows preserva os projetos e o WSL.
 
@@ -324,6 +343,10 @@ O projeto leva o arquivo importado internamente. Em **Física → Configurar gru
 Extraia o ZIP **Windows x64** inteiro e abra **FoamStudio.exe**. O pacote inclui o Python e as bibliotecas da interface. Para gerar malhas Gmsh, selecione o seu `gmsh.exe` em **Malha**. A verificação e a simulação usam o OpenFOAM no WSL.
 
 Para gerar o pacote a partir do código-fonte, rode `python packaging/build_windows.py workspace/FoamStudio-Windows-x64` com CPython completo para Windows e MinGW-w64 no `PATH`.
+Também é possível informar `--runtime /caminho/runtime` para copiar um runtime
+privado CPython 3.12+ com Tkinter e arquivo `._pth`. Use `--source-commit HASH`
+para registrar a origem em `BUILDINFO.json`; a validação executa o Python incluído
+no pacote. O destino do pacote portátil deve ser uma pasta nova.
 
 ### Editor de contornos e turbulência
 
@@ -645,11 +668,11 @@ A suíte roda também com `python -m pytest` quando Pytest estiver disponível. 
 
 ### Periodicidade no CFD–DEM
 
-O DEM herda automaticamente os pares periódicos do CFD. São aceitas faces completas
-opostas da caixa por translação em X, Y ou Z. Fronteiras inclinadas, rotacionais ou
-parciais são rejeitadas com uma mensagem; não são aproximadas por uma periodicidade
-em outra direção. Configure as faces em Física e gere novamente a malha antes de
-executar o caso acoplado.
+O DEM herda automaticamente os pares periódicos do CFD por translação em X, Y ou Z.
+Nos contornos 2D nativos, as faces podem ter recortes de obstáculos: as aberturas
+opostas precisam ter a mesma área e malhas coincidentes por translação, verificadas
+nó a nó. Fronteiras inclinadas ou rotacionais são rejeitadas. Configure as faces em
+Física e gere novamente a malha antes de executar o caso acoplado.
 
 A caixa DEM usa os mesmos limites físicos do domínio CFD em X/Y (e em Z para esferas); as faces periódicas não entram
 nas paredes ou saídas DEM. A inserção verifica contato com imagens periódicas de
@@ -759,3 +782,11 @@ reconstruído com **Somente o último** ou **Amostra**. Havendo a série MPI com
 a cena seleciona **Decomposed Case** automaticamente para animar também o fluido.
 A reprodução inicia no primeiro quadro e termina no último passo salvo; quadros
 DEM posteriores ao estado CFD concluído não são incluídos.
+
+### Exemplo: meio poroso com grãos cruzando a periodicidade
+
+Execute [cheesecake_periodico_2d.py](examples/cheesecake_periodico_2d.py) em
+**Scripts → Executar script de geometria**. O exemplo tem trechos livres na entrada
+e na saída, grãos circulares fixos e periodicidade em Y, incluindo grãos repartidos
+entre as duas bordas. Os parâmetros editáveis e as instruções estão no
+[guia do exemplo](examples/cheesecake_periodico_2d.md).

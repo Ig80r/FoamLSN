@@ -12,6 +12,7 @@ from .fluids import validate_rheology
 from .planar import edges, inside, intersections
 from .surfaces import section
 from .periodic import validate_pairs
+from .periodic_geometry import canonical_solid, validate_solid, image_rows, crosses_periodic
 from .flow_models import FLOW_CATALOG, FLOW_MODELS, RAS_MODELS, LES_MODELS, FLOW_REGIMES
 
 GMSH_ALGORITHMS = {"auto": ("Automático", 2), "delaunay": ("Delaunay", 5),
@@ -448,8 +449,11 @@ class Project:
         nz = 1 if self.geometry.planar else self.mesh.nz
         if self.mesh.nx * self.mesh.ny * nz > 2_147_483_647:
             raise ValueError("A contagem de células excede o intervalo de índices de 32 bits.")
+        object.__setattr__(self,'solids',tuple(canonical_solid(self,solid) for solid in self.solids))
         for solid in self.solids:
-            solid.check_domain(self.geometry)
+            validate_solid(self,solid)
+        if self.mesh.method=='ogrid' and crosses_periodic(self):
+            raise ValueError('Para um obstáculo atravessando uma fronteira periódica, use Gmsh ou malha cartesiana. O-grid requer o obstáculo inteiro no interior.')
         roles = tuple(tuple(item) for item in self.volume_roles)
         if (len(roles) != len(dict(roles)) or any(type(tag) is not int or tag < 1 or role not in
                 ("inlet", "outlet", "wall", "slip", "cyclic") for tag, role in roles)):
@@ -469,12 +473,6 @@ class Project:
             tolerance = max(x, y) * 1e-12
             if any(not (-tolerance <= a <= x + tolerance and -tolerance <= b <= y + tolerance) for a, b in contour):
                 raise ValueError("Mantenha o contorno dentro das dimensões da prancheta.")
-            for solid in self.solids:
-                loop = section(solid)
-                if (not all(inside(p, contour) for p in loop) or any(
-                    intersections(a, b, c, d, max(x, y) * 1e-10) for a, b in edges(loop) for c, d in edges(contour)
-                )):
-                    raise ValueError(f"{solid.name} deve ficar dentro do contorno desenhado.")
         if self.mesh.method != "gmsh" and any(s.kind == "polygon" or s.edge_roles for s in self.solids):
             raise ValueError("Polígonos editáveis e fronteiras internas personalizadas requerem Gmsh 2D.")
         if self.flow.adaptive and not self.geometry.planar:
@@ -537,6 +535,10 @@ class Project:
                 specs.extend(zip(groups, solid.edge_roles or ("wall",) * len(groups), normals))
         return specs
 
+    @property
+    def meshing_solids(self):
+        return tuple(image for _,image in image_rows(self))
+
     def periodic_translations(self):
         if self.patch_pairs:
             return list(self.patch_pairs)
@@ -544,9 +546,10 @@ class Project:
             return []
         if self.profile:
             return list(self.profile.translations())
-        return [(FACE_NAMES[i], FACE_NAMES[i + 1], shift)
-                for i, shift in ((0, (self.geometry.length, 0)), (2, (0, self.geometry.height)))
-                if self.boundaries.faces[i] == "cyclic"]
+        return [(FACE_NAMES[i], FACE_NAMES[i + 1], shift[:2] if self.geometry.planar else shift)
+                for i, shift in ((0, (self.geometry.length, 0, 0)), (2, (0, self.geometry.height, 0)),
+                                 (4, (0, 0, self.geometry.depth)))
+                if self.boundaries.faces[i] == "cyclic" and (i<4 or not self.geometry.planar)]
 
 
 def write_json(path: Path, data) -> None:

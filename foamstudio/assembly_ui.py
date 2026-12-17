@@ -10,6 +10,7 @@ from .history import GeometryUndo, undoable
 from .geometry import PART_ROLES, PLANAR_KINDS, PRIMITIVES, VOLUME_KINDS, Part, Solid
 from .shape_presets import PALETTE, primitive
 from .viewport import Viewport
+from .periodic_geometry import box_axes, canonical_solid
 
 
 class AssemblyEditor(GeometryUndo):
@@ -219,6 +220,8 @@ class AssemblyEditor(GeometryUndo):
         colors = ({"fluid": "#82bd91", "obstacle": "#eda56b", "guide": "#8e9c95"} if self.canvas.dark else
                   {"fluid": "#367845", "obstacle": "#b95d21", "guide": "#67766d"})
         self.canvas.scene_shapes = tuple((part.shape, colors[part.role]) for part in self.parts)
+        enabled=self.planar and (any(box_axes(self.project)) or bool(self.project.profile and self.project.profile.pairs))
+        self.canvas.scene_periodic=frozenset(i for i,part in enumerate(self.parts) if enabled and part.role=='obstacle')
         self.canvas.scene_wire = ({i for i, p in enumerate(self.parts) if p.role != "obstacle"}
                                   if not self.planar and self.transparent.get() else set())
         if frame:
@@ -246,6 +249,7 @@ class AssemblyEditor(GeometryUndo):
         self._selection_changed()
 
     def _transform(self, index, shape):
+        if index in self.canvas.scene_periodic:shape=canonical_solid(self.project,shape)
         if self._drag_before is None:
             self._drag_before=tuple(self.parts)
         self.parts[index] = replace(self.parts[index], shape=shape)

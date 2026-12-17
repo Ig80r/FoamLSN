@@ -106,7 +106,7 @@ def patches(path):
 
 def section_boundary_types(project):
     types = dict(zip(FACE_NAMES, project.boundaries.active(True)))
-    types.update((f"solid_{i}", "wall") for i in range(1, len(project.solids) + 1))
+    types.update((f"solid_{i}", "wall") for i in range(1, len(project.meshing_solids) + 1))
     return types
 
 

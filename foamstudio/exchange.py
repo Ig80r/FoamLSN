@@ -15,6 +15,7 @@ from .cad3d import volume_script
 from .geometry import Part, Solid
 from .gmsh_mesh import execute_gmsh, run_gmsh, geometry_script
 from .volume_view import VolumeMesh
+from .periodic_geometry import crosses_periodic
 
 
 def cross(a, b):
@@ -145,7 +146,8 @@ def project_geo(project, *, extrude=False):
     if project.geometry.planar:
         script = geometry_script(project)
         if extrude:
-            script += (f'ext[] = Extrude {{0, 0, {project.geometry.depth:.17g}}} {{ Surface{{1}}; }};\n'
+            surfaces=':' if crosses_periodic(project) else '1'
+            script += (f'ext[] = Extrude {{0, 0, {project.geometry.depth:.17g}}} {{ Surface{{{surfaces}}}; }};\n'
                        'Mesh.SaveAll = 1;\n')
         return script
     if project.mesh.method == "gmsh3d":
@@ -154,7 +156,7 @@ def project_geo(project, *, extrude=False):
     domain = Solid("box", "Domain", box.length/2, box.height/2, box.depth/2,
                    box.length, box.height, box.depth)
     parts = project.parts if any(p.role == "fluid" for p in project.parts) else (
-        Part(domain), *(Part(s, "obstacle") for s in project.solids))
+        Part(domain), *(Part(s, "obstacle") for s in project.meshing_solids))
     return volume_script(replace(project, parts=parts))
 
 

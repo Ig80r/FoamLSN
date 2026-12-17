@@ -208,14 +208,18 @@ class Solid:
             return (*low[:2], 0), (*high[:2], box.depth)
         return low, high
 
-    def check_domain(self, box):
+    def check_domain(self, box, *, periodic=(False, False, False)):
         kinds = PLANAR_KINDS if box.planar else VOLUME_KINDS
         if self.kind not in kinds:
             raise ValueError(f"{self.name} não é compatível com a dimensão do domínio.")
         limits = (box.length, box.height) if box.planar else (box.length, box.height, box.depth)
         low, high = self.bounds(box)
-        if any(lo <= 0 or hi >= limit for lo, hi, limit in zip(low, high, limits)):
-            raise ValueError(f"{self.name} deve ficar no interior do domínio.")
+        for lo, hi, limit, active in zip(low, high, limits, periodic):
+            if active:
+                if hi-lo >= limit:
+                    raise ValueError(f"{self.name} deve ser menor que o período no eixo periódico.")
+            elif lo <= 0 or hi >= limit:
+                raise ValueError(f"{self.name} deve ficar no interior do domínio nas fronteiras não periódicas.")
 
     def topo_source(self, box, index):
         if ((self.angle and self.kind in ("rectangle", "box"))

@@ -72,14 +72,19 @@ def run_project_script(script, project, emit, cancel, *, workspace, mode="geomet
         scratch = Path(directory).resolve()
         source, result = scratch / "input.json", scratch / "output.json"
         project.save(source)
-        command = [sys.executable, "-X", "utf8", "-m", "foamstudio.geometry_script",
+        # Embedded Python's ._pth ignores cwd/PYTHONPATH and can point at an
+        # older installation. Pin the child to the package running this window.
+        package_root = Path(__file__).resolve().parents[1]
+        bootstrap = ("import sys; sys.path.insert(0, sys.argv.pop(1)); "
+                     "from foamstudio.geometry_script import _main; _main(*sys.argv[1:])")
+        command = [sys.executable, "-X", "utf8", "-c", bootstrap, str(package_root),
                    str(script.resolve()), str(source), str(result)]
         if mode != "geometry":
             command.append(mode)
         logfile = scratch / "python.log"
         with logfile.open("wb") as log:
             with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                                  cwd=Path(__file__).resolve().parents[1],
+                                  cwd=package_root,
                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as process:
                 while process.poll() is None:
                     if cancel.wait(.1):
