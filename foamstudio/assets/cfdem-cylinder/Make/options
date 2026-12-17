@@ -4,6 +4,14 @@ include $(CFDEM_ADD_LIBS_DIR)/$(CFDEM_ADD_LIBS_NAME)
 
 PFLAGS += -DCFDEMWMPROJECTVERSION="$(CFDEM_WM_PROJECT_VERSION)"
 
-EXE_INC = +    $(PFLAGS) $(PINC) $(CFDEM_ADD_INCOMPTURBMOD_PATHS) +    -I$(LIB_SRC)/finiteVolume/lnInclude +    -I$(LIB_SRC)/meshTools/lnInclude +    -I$(LIB_SRC)/transportModels +    -I$(CFDEM_LIGGGHTS_SRC_DIR) +    -I$(CFDEM_SRC_DIR)/lagrangian/cfdemParticle/lnInclude
+EXE_INC = \
+    $(PFLAGS) $(PINC) $(CFDEM_ADD_INCOMPTURBMOD_PATHS) \
+    -I$(LIB_SRC)/finiteVolume/lnInclude \
+    -I$(LIB_SRC)/meshTools/lnInclude \
+    -I$(LIB_SRC)/transportModels \
+    -I$(CFDEM_LIGGGHTS_SRC_DIR) \
+    -I$(CFDEM_SRC_DIR)/lagrangian/cfdemParticle/lnInclude
 
-LIB_LIBS = +    $(PLIBS) -L$(CFDEM_LIB_DIR) -l$(CFDEM_LIB_NAME) +    -lfiniteVolume -lmeshTools
+LIB_LIBS = \
+    $(PLIBS) -L$(CFDEM_LIB_DIR) -l$(CFDEM_LIB_NAME) \
+    -lfiniteVolume -lmeshTools

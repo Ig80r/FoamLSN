@@ -72,7 +72,6 @@ def snappy_contents(project):
     for name, solid in zip(names, project.solids):
         surface = analytic_surface(solid, box, name, depth if planar else None)
         surfaces.append("    " + (surface or f"{name}.stl {{ type triSurfaceMesh; name {name}; }}"))
-    geometry = "\n".join(surfaces)
     levels = "\n".join(
         f"        {name} {{ level ({mesh.refinement} {mesh.refinement}); patchInfo {{ type wall; }} }}"
         for name in names
@@ -82,7 +81,30 @@ def snappy_contents(project):
         bands = f"({mesh.refine_band:.15g} {mesh.refinement})"
         if mesh.refinement > 1:
             bands += f" ({2 * mesh.refine_band:.15g} {mesh.refinement - 1})"
-        regions = "\n".join(f"        {name} {{ mode distance; levels ({bands}); }}" for name in names)
+        regions = "\n".join(f"        {name} {{ mode distance; levels ({bands}); }}" for name in names) if mesh.refine_obstacles else ''
+    base=max(box.length/mesh.nx,box.height/mesh.ny)
+    if planar:
+        for index,region in enumerate(project.refinement_regions,1):
+            if not region.enabled:
+                continue
+            name=f'refine_region_{index}'
+            surface=analytic_surface(region.shape,box,name,depth)
+            surfaces.append('    '+(surface or f'{name}.stl {{ type triSurfaceMesh; name {name}; }}'))
+            level=max(0,math.ceil(math.log2(base/region.cell_size)))
+            regions+=f'\n        {name} {{ mode inside; levels ((1e15 {level})); }}'
+        if mesh.refine_outer_walls:
+            for index,role in enumerate(project.boundaries.faces[:4]):
+                if role not in ('wall','slip'):
+                    continue
+                axis=index//2;side=index%2;size=(box.length,box.height)[axis]
+                low=[-1e-8,-1e-8,-depth];high=[box.length+1e-8,box.height+1e-8,2*depth]
+                if side:low[axis]=size-mesh.outer_wall_band
+                else:high[axis]=mesh.outer_wall_band
+                name=f'refine_outer_{index}'
+                surfaces.append(f'    {name} {{ type searchableBox; min {foam_vector(low)}; max {foam_vector(high)}; }}')
+                level=max(0,math.ceil(math.log2(base/mesh.outer_wall_size))) if mesh.outer_wall_size else mesh.refinement
+                regions+=f'\n        {name} {{ mode inside; levels ((1e15 {level})); }}'
+    geometry = "\n".join(surfaces)
     background_cells = mesh.nx * mesh.ny * nz
     max_cells = min(2_147_483_647, max(1_000_000, background_cells * 16))
     seed = foam_vector((0.37 * box.length / mesh.nx, 0.37 * box.height / mesh.ny, 0.37 * depth / nz))

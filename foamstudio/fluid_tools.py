@@ -136,7 +136,7 @@ def suggest_mesh(studio):
         try:
             length, target = (float(var.get().replace(",", ".")) for var in (char, goal))
             re, size, wall, counts, first = mesh_estimate(box, flow.inlet_speed, flow.viscosity,
-                                                        length, target, turbulent=flow.ras_model is not None)
+                                                        length, target, turbulent=flow.turbulent)
         except (ValueError, OverflowError, ZeroDivisionError):
             info.set("Preencha comprimentos e y⁺ com valores positivos.")
             apply_button.state(["disabled"])

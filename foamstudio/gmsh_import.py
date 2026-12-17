@@ -290,6 +290,10 @@ def generate_import(project, case, output, header, emit, cancel, executable):
     path = create_msh(asset, case, emit, cancel, executable, size=project.mesh.gmsh_size, pairs=project.patch_pairs)
     parts = mesh_parts(read_msh(path, asset["scale"]), asset["dimension"])
     bounds(parts[0], asset["dimension"])
+    if asset["dimension"]==2 and project.mesh.remesh_import:
+        from .remesh_planar import remesh_import
+        emit("Regerando a malha 2D pelos contornos importados; mantendo os grupos de fronteira.\n")
+        parts=remesh_import(project,parts,case,emit,cancel,executable)
     writer = write_2d if asset["dimension"] == 2 else write_3d
     specs = writer(project, output, header, *parts)
     write_json(case / "volume_patches.json", specs)

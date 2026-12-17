@@ -52,6 +52,7 @@ class Viewport(tk.Canvas):
         self.scene_shapes = None
         self.scene_bounds = None
         self.scene_wire = set()
+        self.context_edges = ()
         self.mesh_path = None
         self.fitted_lines = ()
         self.fitted_count = 0
@@ -177,15 +178,22 @@ class Viewport(tk.Canvas):
         if not (resize or rotate or axis is not None):
             hits = [i for i, (polygon, _) in reversed(self.objects.items()) if inside(self.drag, polygon)]
             def hit_order(i):
-                shape = self.project.solids[i] if self.scene_shapes is None else self.scene_shapes[i][0]
+                shape = self.shape_at(i)
                 depth = (shape.z*math.sin(self.elevation) -
                          (shape.y*math.cos(self.angle)-shape.x*math.sin(self.angle))*math.cos(self.elevation))
                 return i in self.scene_wire, -depth
             index = min(hits, key=hit_order, default=None)
         self.on_select(index)
         if index is not None:
-            solid = self.project.solids[index] if self.scene_shapes is None else self.scene_shapes[index][0]
+            solid = self.shape_at(index)
             self.transform = (index, solid, self.objects[index][1], resize, bool(getattr(event, "state", 0) & 1), rotate, axis)
+
+    def shape_at(self,index):
+        if self.scene_shapes is not None:
+            return self.scene_shapes[index][0]
+        if index<len(self.project.solids):
+            return self.project.solids[index]
+        return self.project.refinement_regions[index-len(self.project.solids)].shape
 
     def _release(self, _event):
         self.draft_drag = None
@@ -451,7 +459,7 @@ class Viewport(tk.Canvas):
                                          fill=shade)
             except ValueError as error:
                 self.create_text(18, 44, text=str(error), anchor="nw", fill=foreground, width=max(40, width - 36))
-        for z in sorted({0, lz}) if not project.profile and self.scene_shapes is None else ():
+        for z in sorted({0, lz}) if not project.profile and self.scene_shapes is None and not self.context_edges else ():
             for y in (0, ly):
                 line((0, y, z), (lx, y, z), border, 2)
             for x in (0, lx):
@@ -473,6 +481,10 @@ class Viewport(tk.Canvas):
         shapes = self.scene_shapes if self.scene_shapes is not None else tuple(
             (solid, "#efa678" if self.dark else "#ad4f23") for solid in project.solids
         )
+        if geometry.planar and self.scene_shapes is None:
+            shapes+=tuple((region.shape,'#f26b73' if region.enabled else '#876466') for region in project.refinement_regions)
+        for a,b in self.context_edges:
+            self.create_line(*self.project_point(a),*self.project_point(b),fill=border,width=2)
         indexed = tuple(enumerate(shapes))
         if not geometry.planar:
             def depth(point):
@@ -517,12 +529,17 @@ class Viewport(tk.Canvas):
             for _, face, rgb in sorted(rendered):
                 self.create_polygon(*(v for point in face for v in self.project_point(point)), fill=rgb, outline=rgb)
         for index, (solid, color) in indexed:
-            shade = "#f4c166" if self.dark and index == self.selected_solid else (
+            region = geometry.planar and self.scene_shapes is None and index>=len(project.solids)
+            shade = color if region else "#f4c166" if self.dark and index == self.selected_solid else (
                 "#9b580e" if index == self.selected_solid else color
             )
             points, centre = self._draw_solid(solid, geometry, maximum, screen, shade,
                                               geometry.planar or self.display_mode in ("wire", "edges") or index in self.scene_wire or index == self.selected_solid)
             self.objects[index] = (points, centre)
+            if region:
+                spec=project.refinement_regions[index-len(project.solids)]
+                self.create_line(*(v for p in (*points,points[0]) for v in p),fill=shade,width=3 if index==self.selected_solid else 2,dash=(6,3))
+                self.create_text(centre[0],min(p[1] for p in points)-12,text=f'{solid.name} · h={spec.cell_size:g} m',fill=shade)
             if not self.show_grid and solid.kind == "polygon" and index == self.selected_solid and self.draft is None:
                 for face, (a, b) in enumerate(pairwise((*points, points[0])), 1):
                     self.create_text((a[0] + b[0]) / 2 + 4, (a[1] + b[1]) / 2 - 5,

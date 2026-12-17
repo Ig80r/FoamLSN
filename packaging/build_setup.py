@@ -14,10 +14,12 @@ def build(portable, target):
     with TemporaryDirectory(dir=target.parent) as directory:
         staging = Path(directory)
         skip = {"__pycache__", "workspace", "installation.json"}
+        replaced = {"foamstudio/windows_setup.py", "install_openfoam.sh", "install_cfdem.sh",
+                    "cfdem-profile.sh", "uninstall.ps1"}
         with ZipFile(staging / "payload.zip", "w", ZIP_DEFLATED) as archive:
             for file in sorted(portable.rglob("*")):
                 relative = file.relative_to(portable)
-                if file.is_file() and not skip.intersection(relative.parts) and relative.as_posix() != "foamstudio/windows_setup.py":
+                if file.is_file() and not skip.intersection(relative.parts) and relative.as_posix() not in replaced:
                     archive.write(file, relative.as_posix())
             archive.write(setup_module, "foamstudio/windows_setup.py")
             for name in ("install_openfoam.sh", "install_cfdem.sh", "cfdem-profile.sh"):

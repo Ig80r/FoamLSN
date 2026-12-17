@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # OpenFOAM 6 and CFDEM must be sourced in this order in a fresh Bash process.
 _foamlsn_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+export WM_CXX_STD=c++14
 source "$_foamlsn_root/OpenFOAM-6/etc/bashrc" || return
 export CFDEM_VERSION=PUBLIC
 export CFDEM_VERBOSE=false

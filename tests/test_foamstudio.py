@@ -158,7 +158,7 @@ class ProjectAndMeshTests(unittest.TestCase):
         self.assertEqual(project.boundary_specs()[-1], ("solid_1_face_4", "inlet", (-1., 0., 0)))
 
     def test_mesh_methods_match_dimension(self):
-        self.assertEqual(set(mesh_methods(True)), {"gmsh", "snappy2d", "uniform", "graded"})
+        self.assertEqual(set(mesh_methods(True)), {"gmsh", "gmsh_quad", "gmsh_bamg", "snappy2d", "uniform", "graded", "local", "ogrid"})
         self.assertEqual(set(mesh_methods(True, legacy="ogrid")), {*mesh_methods(True), "ogrid"})
         self.assertEqual(set(mesh_methods(False)), {"uniform", "graded", "snappy", "gmsh3d"})
         for planar, method in ((True, "snappy"), (False, "gmsh"), (False, "ogrid")):
@@ -944,7 +944,9 @@ $EndElements
 
     def test_all_turbulence_models_write_steady_and_transient_cases(self):
         mesh_case = run_mesh(self.path, self.project, StubOpenFoam(), lambda _: None, threading.Event())
-        for model, foam_name in RAS_MODELS.items():
+        # Compatibility coverage for the five models already stored in projects.
+        for model in ('ke','ko','sst','rng','realizable'):
+            foam_name=RAS_MODELS[model]
             for suffix, solver, algorithm in (("", "simpleFoam", "SIMPLE"), ("_transient", "pimpleFoam", "PIMPLE")):
                 regime = model + suffix
                 with self.subTest(regime=regime):

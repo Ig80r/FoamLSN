@@ -15,6 +15,7 @@ from .geometry import FACE_NAMES
 from .project import GMSH_ALGORITHMS
 from .section_mesh import signed_area, split_cell, write_planar
 from .surfaces import section
+from .refinement import size_controls
 
 
 def geometry_script(project):
@@ -24,7 +25,7 @@ def geometry_script(project):
     bulk = mesh.gmsh_size or max(box.length, box.height) / 60
     circle_sizes = [s.a / 4 for s in project.solids if s.kind == "circle"]
     wall = mesh.gmsh_wall_size or min([bulk / 3, *circle_sizes])
-    if project.solids and wall > bulk:
+    if project.solids and mesh.refine_obstacles and wall > bulk:
         raise ValueError("O tamanho junto ao sólido deve ser menor ou igual ao tamanho no fluido.")
     points, curves, loops, groups = [], [], [], []
     short_edges = defaultdict(list)
@@ -101,7 +102,7 @@ def geometry_script(project):
     for a, b, (dx, dy) in project.periodic_translations():
         controls.append(f"Periodic Curve {{{face_tags[b]}}} = {{{face_tags[a]}}} Translate {{{dx:.17g}, {dy:.17g}, 0}};")
     fields = []
-    if solid_curves:
+    if solid_curves and mesh.refine_obstacles:
         controls.extend(("Field[1] = Distance;", f"Field[1].CurvesList = {{{', '.join(map(str, solid_curves))}}};",
                          "Field[1].Sampling = 150;", "Field[2] = Threshold;", "Field[2].InField = 1;",
                          f"Field[2].SizeMin = {wall:.17g};", f"Field[2].SizeMax = {bulk:.17g};",
@@ -122,6 +123,12 @@ def geometry_script(project):
             f"Field[{threshold}].DistMax = {size + 2.5 * (bulk - size):.17g};",
         ))
         fields.append(threshold)
+    roles = {name:role for name,role,_ in project.boundary_specs()}
+    walls = [tag for name,tag in face_tags.items() if roles.get(name) in ('wall','slip')]
+    additional,extra_tags,minimum = size_controls(project,bulk,walls,start=max(1000,max(fields,default=0)+1))
+    controls.extend(additional)
+    fields.extend(extra_tags)
+    controls.append(f"Mesh.MeshSizeMin = {min(minimum,wall if solid_curves and mesh.refine_obstacles else bulk,*short_edges):.17g};")
     if len(fields) > 1:
         combined = fields[-1] + 1
         controls.extend((f"Field[{combined}] = Min;",

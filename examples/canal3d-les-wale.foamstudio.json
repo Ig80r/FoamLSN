@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "name": "Canal 3D · LES WALE · configuração inicial",
+  "geometry": {"length": 1.0, "height": 0.2, "depth": 0.2, "planar": false},
+  "mesh": {"method": "uniform", "nx": 64, "ny": 24, "nz": 24},
+  "flow": {
+    "regime": "wale_transient",
+    "inlet_speed": 1.0,
+    "viscosity": 0.00001,
+    "iterations": 100,
+    "delta_t": 0.001,
+    "max_courant": 0.5,
+    "intensity": 0.05,
+    "turbulent_length": 0.01
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "Canal 2D · paredes e região de refino",
+  "geometry": {"length": 1.0, "height": 0.2, "depth": 0.01, "planar": true},
+  "mesh": {
+    "method": "gmsh",
+    "gmsh_size": 0.025,
+    "refine_obstacles": false,
+    "refine_outer_walls": true,
+    "outer_wall_size": 0.004,
+    "outer_wall_band": 0.025
+  },
+  "solids": [
+    {"kind": "circle", "name": "Obstáculo", "x": 0.3, "y": 0.1, "z": 0.005, "a": 0.025}
+  ],
+  "refinement_regions": [
+    {
+      "shape": {"kind": "rectangle", "name": "Região de fluido refinada", "x": 0.7, "y": 0.1,
+                "z": 0.005, "a": 0.15, "b": 0.08, "c": 0.01, "angle": 15},
+      "cell_size": 0.004,
+      "transition": 0.025,
+      "enabled": true
+    }
+  ]
+}

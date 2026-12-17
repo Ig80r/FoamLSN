@@ -28,7 +28,7 @@ campos CFD e a velocidade da partícula estiverem disponíveis no tempo final.
 
 Interface desktop para preparar, simular e analisar casos CFD com OpenFOAM.
 
-Versão atual do código: **0.22.0**. Veja o [histórico de mudanças](CHANGELOG.md).
+Versão atual do código: **0.22.4**. Veja o [histórico de mudanças](CHANGELOG.md).
 O projeto foi importado da versão 0.20.7, distribuída como FoamStudio.
 
 
@@ -175,7 +175,7 @@ Se a geração com uma versão de Gmsh sem suporte a Netgen falhar, use uma vers
 com esse otimizador. A otimização pode aumentar o tempo de geração; ela roda
 no processo de trabalho, mantendo a interface disponível.
 
-Na aba **Física**, use **Raio X** para ver os obstáculos internos com o contorno
+Na aba **Física** em 3D, use **Raio X** para ver os obstáculos internos com o contorno
 do domínio em aramado. **Todos os contornos** mostra a superfície externa;
 **Só obstáculos** isola os obstáculos reconhecidos. A lista de patches e
 **Face selecionada** permitem acessar contornos ocultos. Use **Configurar face /
@@ -235,7 +235,7 @@ Ajuste os caminhos de `git add` aos arquivos que editou. Abra o programa a parti
 
 ### Instalador para Windows
 
-Abra **FoamLSN-0.22.0-Setup-Windows-x64.exe** e selecione a distribuição WSL que já usa. Para atualizar, selecione a pasta da instalação existente. Mantenha `auto` no campo **OpenFOAM (arquivo bashrc)** para detectar o ambiente de CFD. Para uma instalação personalizada, informe o caminho Linux até o `etc/bashrc`.
+Abra **FoamLSN-0.22.4-Setup-Windows-x64.exe** e selecione a distribuição WSL que já usa. Para atualizar, selecione a pasta da instalação existente. Mantenha `auto` no campo **OpenFOAM (arquivo bashrc)** para detectar o ambiente de CFD. Para uma instalação personalizada, informe o caminho Linux até o `etc/bashrc`.
 
 Deixe **Instalar OpenFOAM e CFD–DEM** selecionado. O instalador reutiliza a distribuição e o perfil CFD–DEM existente, quando encontrados. Em uma instalação nova, ele baixa e compila OpenFOAM Foundation 6, CFDEMcoupling e LIGGGHTS em `~/.local/share/foamlsn/cfdem-6` e registra o perfil no aplicativo. A compilação exige internet e pode demorar. O terminal do Ubuntu pode solicitar a senha do `sudo`. O log da compilação fica em `~/.local/share/foamlsn/cfdem-6/install.log`. A desinstalação pelo Windows preserva os projetos e o WSL.
 
@@ -243,9 +243,9 @@ Para compilar o instalador, gere primeiro o pacote portátil e rode `python pack
 
 ### Fluido e resolução
 
-Nos transientes turbulentos (URANS), o **Courant alvo** padrão é 0,5. O PIMPLE ajusta o passo interno e grava por tempo físico. Assim, **Passo de tempo** limita o passo interno e também determina o intervalo de gravação. **Intervalos de saída × Passo de tempo** define o tempo final. Use Courant alvo igual a zero para rodar com passo fixo. A malha adaptativa laminar conserva o cálculo com passo fixo.
+Nos transientes turbulentos (URANS, SAS, DES e LES), o **Courant alvo** padrão é 0,5. O PIMPLE ajusta o passo interno e grava por tempo físico. Assim, **Passo de tempo** limita o passo interno e também determina o intervalo de gravação. **Intervalos de saída × Passo de tempo** define o tempo final. Use Courant alvo igual a zero para rodar com passo fixo. A malha adaptativa laminar conserva o cálculo com passo fixo.
 
-Em um transiente com mais de um núcleo, a aba **Solver** oferece **Todos os tempos**, **Quantidade de quadros** ou **Somente o último**. A quantidade escolhida é distribuída pelos tempos gravados e inclui o último quadro. O solver mantém os campos MPI nos tempos originais. Em **Resultados → Abrir no ParaView**, selecione **Case Type → Decomposed Case → Apply** para ver a série completa. Em casos com malha adaptativa e reconstrução seletiva, o ParaView abre um bloco de cada vez. O FoamStudio reconstrói internamente o checkpoint necessário ao próximo bloco.
+Com mais de um núcleo, **Solver → Resultados MPI** oferece **Sem juntar · leitura direta MPI**, **Juntar todos os tempos**, **Juntar uma amostra** e **Juntar somente o último**. Em **Sem juntar**, o solver mantém os campos nas pastas `processorN` e não executa `reconstructPar`. A aba **Resultados** abre todos os instantes completos diretamente, incluindo animação, campos e linhas de corrente, sobre a malha original. O mapa `cellProcAddressing` posiciona os valores de cada processo em memória; nenhum campo global é gravado para visualizar. O modo funciona em malhas fixas 2D, Gmsh e 3D, CFD e CFD–DEM. As exportações CSV, VTK e EnSight também usam os dados paralelos. Em **Abrir no ParaView**, o caso permanece disponível como **Decomposed Case**. Nos outros modos, a amostra inclui o último quadro e os arquivos MPI continuam preservados.
 
 Na aba **Solver**, o seletor de gráficos acompanha resíduos iniciais e finais, Courant, continuidade, queda de pressão, vazões e desequilíbrio de vazão. Courant e continuidade vêm do log. A queda de pressão é a diferença das pressões médias ponderadas por área na entrada e na saída, convertida em Pa com a densidade do projeto. A vazão soma o fluxo volumétrico `phi` nos contornos. Nos transientes, pressão e vazão são amostradas nos tempos de gravação. Os resultados antigos mostram as séries disponíveis no log.
 
@@ -289,11 +289,67 @@ Em **Física**, clique na linha que deseja configurar em 2D ou numa face visíve
 - As condições existentes acompanham as arestas preservadas e as bordas novas começam como paredes. Pares periódicos só permanecem quando os dois lados continuam compatíveis. Ao estender o contorno para coordenadas negativas, o editor desloca o conjunto para o primeiro quadrante e amplia a prancheta.
 - O Gmsh recebe as curvas Bézier do domínio. Operações booleanas calculam cruzamentos a partir de uma aproximação poligonal. Curvas que sobrevivem inteiras voltam a ser Bézier e os trechos cortados podem ficar segmentados. Selecione dois sólidos com Ctrl para as operações entre sólidos. A ordem da lista define A e B.
 - Em **Física**, abra **Editar faces do contorno ou dos sólidos**. Selecione qualquer aresta do polígono para atribuir entrada, saída ou parede. Para periodicidade, selecione dois lados externos que se sobreponham por translação e tenham normais opostas. Círculos e elipses mantêm um patch por objeto.
-- Em **Solver**, selecione **Permanente** ou **Transiente** e escolha o modelo de escoamento. Os cinco modelos turbulentos (k-ω SST, k-ω padrão, k-ε padrão, k-ε realizável e k-ε RNG) funcionam com ambas as opções. O botão **Guia dos modelos** descreve aplicações e parâmetros de cada modelo. Em **Física**, informe a intensidade como fração e a escala de comprimento em metros.
+- Em **Solver**, selecione **Permanente** ou **Transiente** e escolha o modelo de escoamento. **Todos os modelos / custo…** abre o catálogo ordenado do menor para o maior custo típico, com busca, família, descrição e disponibilidade. Em **Física**, informe a intensidade como fração e a escala de comprimento em metros.
 - **Permanente** usa `simpleFoam` para um campo estacionário. **Transiente** usa `pimpleFoam` para acompanhar a evolução no tempo. Informe Δt em segundos e o número de passos e acompanhe o número de Courant no console.
 - No executável portátil, as malhas 2D geradas e os resultados não estruturados são desenhados em uma imagem por quadro com um renderizador nativo de CPU. Em **Resultados**, ative **Malha** quando quiser inspecionar as arestas por cima do campo.
 
 O exemplo `examples\canal2d-contorno-urans.foamstudio.json` reúne contorno desenhado, obstáculo poligonal, periodicidade e URANS.
+
+### Catálogo completo de turbulência incompressível
+
+O catálogo cobre os 34 fechamentos registrados na biblioteca incompressível do
+OpenFOAM v2606: laminar, 19 RANS, SAS, seis DES e sete LES. Os modelos de outras
+físicas, como escoamentos compressíveis, multifásicos e modelos constitutivos
+viscoelásticos, exigem outros solvers e não são tratados como fechamentos de
+turbulência deste solver incompressível. A reologia do fluido continua em Física.
+
+A lista segue esta estimativa de custo do caso completo, considerando resolução
+apropriada: laminar, Spalart–Allmaras, RANS de duas equações, transição/relaxação
+elíptica, tensões de Reynolds, SAS/DES e LES. Modelos dentro da mesma faixa podem
+trocar de posição em medições reais. Malha, tempo simulado, Δt, convergência,
+tratamento de parede e hardware dominam o tempo total; a lista não é um benchmark
+nem uma indicação de qual modelo representa melhor o seu escoamento. Selecionar
+laminar não configura automaticamente uma simulação DNS.
+
+| Família | Modelos |
+| --- | --- |
+| RANS | SpalartAllmaras, kEpsilon, kOmega, RNGkEpsilon, realizableKE, kOmegaSST, GEKO, LamBremhorstKE, LaunderSharmaKE, LienLeschziner, qZeta, ShihQuadraticKE, LienCubicKE, kkLOmega, kOmegaSSTLM, kEpsilonPhitF, LRR, SSG, EBRSM |
+| SAS | kOmegaSSTSAS |
+| DES | SpalartAllmarasDES, SpalartAllmarasDDES, SpalartAllmarasIDDES, kOmegaSSTDES, kOmegaSSTDDES, kOmegaSSTIDDES |
+| LES | Smagorinsky, WALE, sigma, kEqn, dynamicKEqn, dynamicLagrangian, DeardorffDiffStress |
+
+LES, DES e SAS selecionam **Transiente** automaticamente e requerem geometria
+3D. O catálogo e o seletor mostram apenas os modelos compatíveis com a dimensão,
+versão e perfil de cálculo atuais. O botão **?** ao lado do modelo e o **(?)**
+em cada linha do catálogo explicam o fechamento, a aplicação, os campos e o custo.
+Um domínio estreito pode usar LES se continuar tridimensional, com resolução
+suficiente em Z; uma lâmina 2D com faces `empty` não resolve os turbilhões 3D.
+Eles usam transporte
+de velocidade com interpolação linear, tempo de segunda ordem, filtro/delta do
+modelo e os campos adicionais exigidos por ele. RANS convencionais funcionam em
+permanente e transiente; os modelos de transição e de baixo Reynolds exigem malha
+adequada junto às paredes. O aplicativo grava as tensões como campos tensoriais,
+as equações auxiliares e as respectivas condições de contorno.
+
+LES precisa de resolução espacial e temporal suficiente para os grandes
+turbilhões e de condições de entrada representativas. A entrada padrão permanece
+uniforme: intensidade e comprimento inicializam os campos do fechamento e não
+geram flutuações de velocidade resolvidas na entrada. Use desenvolvimento a
+montante ou um precursor quando necessário e descarte o transiente inicial antes
+de obter estatísticas. As condições padrão LES/DES usam `nutUSpaldingWallFunction`;
+avalie a resolução e o tratamento de parede no seu caso. O exemplo
+`examples/canal3d-les-wale.foamstudio.json` é um ponto de partida de configuração,
+sem comprovação de independência de malha ou convergência estatística.
+
+**Compatibilidade:** GEKO requer v2606 e fica indisponível em v2512. O perfil
+CFD–DEM usa OpenFOAM Foundation 6: não oferece GEKO, EBRSM, kEpsilonPhitF, sigma,
+kOmegaSSTDDES ou kOmegaSSTIDDES, mas acrescenta v2f. O catálogo mostra essas
+diferenças; o preparo rejeita escolhas incompatíveis antes da execução. No
+CFD–DEM, mantenha Courant alvo zero e o passo fixo do acoplamento.
+
+Referências: [registro dos modelos incompressíveis](https://api.openfoam.com/2606/turbulentTransportModels_8C_source.html),
+[LES](https://doc.openfoam.com/2306/tools/processing/models/turbulence/les/) e
+[DES](https://doc.openfoam.com/2306/tools/processing/models/turbulence/des/).
 
 Interface desktop para preparar casos CFD com OpenFOAM. O aplicativo organiza geometria, malha, física, solver e resultados. Ele gera malhas com as ferramentas nativas do OpenFOAM, executa escoamentos incompressíveis via WSL e apresenta a convergência e os campos calculados.
 
@@ -395,6 +451,40 @@ O visualizador interno usa a topologia do `polyMesh` ASCII, incluindo o O-grid e
 
 As malhas cartesianas recortam sólidos por meio de `topoSet` e `subsetMesh`. A parede segue as faces das células e fica escalonada em contornos oblíquos e curvos. Mantenha os obstáculos afastados da camada externa.
 
+### Regiões vermelhas e refino nas paredes em 2D
+
+Em **Malha → Método**, escolha entre Gmsh triangular, quadrangular dominante,
+adaptativa BAMG, cartesiana uniforme, graduada, refino local, seção snappy e O-grid.
+A opção quadrangular dominante pode manter triângulos nas transições.
+
+Em **Geometria → Regiões de refinamento**, escolha retângulo, círculo ou elipse e
+clique em **Adicionar refino**. Defina o tamanho de célula em metros, menor que o
+tamanho geral. A região aparece em vermelho sobre o fluido: arraste seu interior
+para mover, as alças X/Y para dimensionar e a alça circular para girar. **Editar
+região** permite informar coordenadas e dimensões exatas; Ctrl+Z desfaz a edição.
+Ela controla o tamanho da malha no fluido, sem criar um sólido, furo ou parede.
+Pode haver várias regiões; na sobreposição prevalece o menor tamanho. A transição
+externa configurável se aplica ao Gmsh; zero calcula uma faixa automática.
+
+Em **Malha**, ative **Refinar paredes externas** e informe tamanho e faixa em
+metros. Esse controle é independente de **Refinar junto aos obstáculos** e usa
+apenas fronteiras externas do tipo parede ou deslizamento, excluindo entradas,
+saídas e pares periódicos. Nas opções cartesianas e snappy, o tamanho solicitado
+é atingido por níveis de subdivisão; o tamanho real pode ficar menor. Zero usa
+uma estimativa automática no Gmsh e os níveis de refino nos outros geradores.
+O-grid mantém seus próprios controles radiais e não aceita regiões livres.
+
+Malhas 2D importadas oferecem **preservar células** e opções para **regerar**
+como triangular, quadrangular ou BAMG. Adicionar uma região ou ativar refino de
+paredes seleciona a regeração triangular. Ela reconstrói os contornos existentes,
+incluindo furos e nomes das fronteiras; curvas de um arquivo MSH permanecem
+representadas pelos segmentos disponíveis nele. Os pares periódicos precisam
+ter segmentos correspondentes por translação.
+
+Após editar, clique em **Gerar e verificar malha** para aplicar o refino e ver as
+arestas reais. A simulação exige a aprovação do `checkMesh`. O exemplo
+`examples/canal2d-regioes-refino.foamstudio.json` combina região vermelha e paredes.
+
 ### Gmsh 2D e condições periódicas
 
 1. Abra `examples\canal2d-gmsh-periodico.foamstudio.json` e entre em **Malha** pela navegação lateral.
@@ -458,17 +548,21 @@ Com a malha já aprovada, a linha de comando equivalente é:
 .\.venv\Scripts\python.exe -m foamstudio --distro Ubuntu simulate '.\workspace\Canal retangular.foamstudio.json'
 ```
 
-### Canal 2D transiente com malha adaptativa
+### Adaptação transiente — interface temporariamente desativada
 
-1. Abra `examples\canal2d-adaptativo.foamstudio.json`. O caso já vem configurado para 60 passos de 0,01 s.
-2. Em **Malha**, clique em **Gerar e verificar malha**. Em **Solver**, confira **Adaptar malha durante o transiente** e execute a simulação laminar.
-3. Em **Resultados**, use **Reproduzir** ou as setas **‹** e **›** para ir quadro a quadro. A barra da linha do tempo permite saltar para um instante. **Malha** mostra as arestas e a vista informa a contagem de células no quadro.
+O controle **Adaptar malha durante o transiente** e seus parâmetros foram
+retirados da interface por enquanto. As novas execuções iniciadas na interface
+usam malha fixa. O refinamento de paredes e as regiões vermelhas de Geometria
+continuam disponíveis e são aplicados antes da simulação. O código e a leitura
+dos resultados adaptativos antigos permanecem para compatibilidade.
 
-Em **Gmsh 2D** e **snappyHexMesh · seção 2D**, ative **Adaptar malha durante o transiente** em **Solver** com o regime laminar transiente. Configure o intervalo em passos, o máximo de avaliações, os limiares em s⁻¹ e o percentual de células-base que podem ficar refinadas. O indicador é a diferença de velocidade entre células vizinhas dividida pela distância entre seus centros. Com o campo de desrefino vazio, uma região volta ao tamanho original quando o indicador cai abaixo de um terço do limiar de refino. Use zero para desativar o desrefino.
+Na implementação anterior, o indicador em malhas Gmsh/snappy era o gradiente de
+velocidade entre células vizinhas. Os exemplos adaptativos continuam executáveis
+pela API/CLI; a leitura direta MPI requer uma malha fixa.
 
 A adaptação aplica um nível de refino e subdivide também as células vizinhas quando necessário para compatibilizar as arestas. Mantém uma camada em Z, faces `empty` e os pares periódicos. O `checkMesh` verifica cada alteração. Regiões cuja subdivisão muda recebem pressão e velocidade médias ponderadas por área. O solver reinicia o trecho com esses campos.
 
-Nas malhas cartesianas, a adaptação usa `refineMesh` em XY e o salto relativo `|Uvizinha − Ucélula| / Uentrada`. O refino cartesiano é cumulativo. O primeiro quadro gravado com uma topologia nova inclui seu `polyMesh`.
+Nas malhas cartesianas sem regiões ou refino de paredes externas, a adaptação usa `refineMesh` em XY e o salto relativo `|Uvizinha − Ucélula| / Uentrada`. O refino cartesiano é cumulativo. Com regiões ou paredes refinadas, usa o indicador de gradiente e a adaptação de polígonos descrita acima. O primeiro quadro gravado com uma topologia nova inclui seu `polyMesh`.
 
 ### Aceleração por GPU
 
@@ -487,3 +581,121 @@ A documentação e os requisitos de compilação estão no [guia oficial da vers
 ```
 
 A suíte roda também com `python -m pytest` quando Pytest estiver disponível. Os testes de integração do orquestrador usam um processo substituto de teste. O procedimento para validar o executável real consta no registro de progresso.
+
+
+### Periodicidade no CFD–DEM
+
+O DEM herda automaticamente os pares periódicos do CFD. São aceitas faces completas
+opostas da caixa por translação em X, Y ou Z. Fronteiras inclinadas, rotacionais ou
+parciais são rejeitadas com uma mensagem; não são aproximadas por uma periodicidade
+em outra direção. Configure as faces em Física e gere novamente a malha antes de
+executar o caso acoplado.
+
+A caixa DEM usa os mesmos limites físicos do domínio CFD em X/Y (e em Z para esferas); as faces periódicas não entram
+nas paredes ou saídas DEM. A inserção verifica contato com imagens periódicas de
+outras partículas e paredes. Os campos auxiliares do CFDEM também recebem condições
+`cyclic`, e os resultados e a exportação para ParaView mostram a imagem periódica
+correta sem alterar IDs ou velocidades.
+
+Na primeira execução periódica, o perfil compila uma correção do mapeamento por
+coordenada na versão pública do CFDEM. Isso requer suas fontes e permissão de
+compilação no perfil; o instalador gerencia essas fontes no diretório do usuário.
+O modelo de cilindros 2D inclui as imagens nas áreas ocupadas e nos braços de torque.
+A periodicidade artificial em Z do disco DEM 2D permanece separada da periodicidade
+física do fluido no plano XY.
+
+Os ensaios de regressão incluem travessia em Y com dois processos MPI, tanto com
+esfera 3D quanto com cilindro 2D em malha Gmsh, verificando ID e volume ocupado.
+
+### Gravidade no CFD e no DEM
+
+Em **Física → Gravidade**, ligue ou desligue o campo gravitacional, escolha
+**−X, +X, −Y, +Y, −Z ou +Z** e informe a intensidade em **m/s²**. O vetor
+resultante aparece na tela e é salvo no projeto. Em 2D no plano XY, use X ou Y;
+as direções Z requerem um projeto 3D. Mudar a gravidade não exige gerar a malha novamente.
+
+No **CFD–DEM**, a configuração é compartilhada: o peso no DEM e o empuxo do
+fluido usam o mesmo vetor. Desligar remove a força gravitacional DEM e zera `g`
+no CFD. Esses modelos de acoplamento trabalham com pressão sem a parcela
+hidrostática; a força do fluido não recebe uma segunda aceleração uniforme.
+
+No **CFD isolado**, ligar adiciona uma fonte de aceleração uniforme à equação
+de momento dos solvers incompressíveis. A pressão calculada inclui a parcela
+hidrostática. As condições de pressão nos contornos de fluxo imposto são
+ajustadas para manter o fluxo prescrito. Este controle não adiciona efeitos
+térmicos ou variação de densidade.
+
+Projetos antigos preservam o comportamento anterior: gravidade de 9,81 m/s²
+em −Y no CFD–DEM, e desligada no CFD isolado. O tutorial de sedimentação também
+oferece ativação, direção e intensidade na seção Física. Salve a configuração
+e inicie uma nova execução para aplicá-la; execuções em andamento são preservadas.
+
+### Ver e programar a inserção em Física
+
+No modo CFD–DEM, abra **Física → Partículas**. A prévia mostra os centros das partículas
+e o diâmetro físico; partículas muito pequenas têm representação mínima de 4 pixels.
+Escolha **Malha / posições importadas**, **Linha** ou **Nuvem**, ajuste o centro e o
+tamanho da região em metros e a velocidade inicial em m/s. A nuvem é reproduzível
+pela semente. A inserção automática precisa da malha gerada para mostrar seus centros.
+As posições são verificadas contra o fluido, as paredes e outras partículas antes da execução.
+
+Arraste uma partícula ou a cruz azul para mover a região. Para ajustar só um centro,
+selecione **Uma partícula**. Em 3D, escolha o plano de arraste **XY**, **XZ** ou **YZ**
+e uma vista em que esse plano esteja visível. Mover um centro individual converte a
+prévia em uma agenda explícita. Em 2D, os cilindros ficam no meio da camada em Z.
+Use a barra abaixo da vista para percorrer os instantes de inserção; ela mostra as
+posições previstas de nascimento, sem simular as trajetórias.
+
+Em **Quando inserir**, escolha todas no início, uma taxa em partículas por segundo ou
+um lote a cada N **passos DEM**. O total limita a quantidade solicitada; a primeira
+partícula/lote entra no primeiro passo configurado (zero por padrão). A taxa por
+segundo distribui os eventos no tempo e arredonda cada instante para o próximo
+passo DEM. O intervalo por passos usa os subpassos DEM, não os passos CFD.
+Configure tempo suficiente no Solver para conter toda a agenda.
+
+**Importar Python** aceita a função inicial `particles(project)` e também
+`insertion(project)`, que gera dicionários com `step` **ou** `time_s`, `position`
+(X Y em 2D, ou X Y Z) e `velocity` opcional (Vx Vy Vz). Exemplo:
+
+```python
+def insertion(project):
+    for i in range(10):
+        yield {"time_s": i * 0.1, "position": (0.2, 0.1), "velocity": (0.1, 0, 0)}
+```
+
+O script roda uma vez e a agenda fica salva no projeto. **Exemplo Python**
+gera um modelo; há também `examples/insercao_programada.py`. Agendas importadas em
+segundos são convertidas para passos DEM na importação; se mudar o passo DEM,
+reimporte para manter os mesmos tempos físicos. A primeira execução programada
+compila o modelo de comandos CFDEM no ambiente instalado.
+
+Clique **Aplicar inserção** e salve o projeto. Durante a execução, cada evento
+verifica se o centro está livre, incluindo imagens periódicas. Se houver uma
+partícula ocupando o local, a tentativa é omitida e registrada no console e no
+resultado; não é adiada. Assim, a taxa solicitada pode superar a taxa efetiva.
+
+Nos cilindros 2D com paredes STL, o domínio artificial DEM em Z é ampliado para
+acomodar a lista de vizinhos das imagens de parede do LIGGGHTS 3.8. A camada CFD
+e a espessura usada na massa dos cilindros continuam sendo as da malha física.
+
+### Parar uma simulação e visualizar partículas
+
+Na aba Solver, **Parar simulação e salvar** solicita o encerramento com gravação
+pelo OpenFOAM. Aguarde o passo em andamento e, nos modos que juntam campos, a reconstrução MPI. O resultado
+parcial abre na aba Resultados, com o instante efetivamente gravado e a indicação
+de parada. A função vale para CFD, CFD–DEM e malha adaptativa. **Cancelar simulação**
+continua interrompendo a execução sem preparar um resultado parcial.
+
+Ao concluir ou parar CFD–DEM, o caso recebe a série `foamlsn-paraview/particulas.pvd`
+e o script `foamlsn-paraview/abrir_foamlsn.py`. **Abrir no ParaView** carrega o fluido
+transparente e as partículas em laranja desde o primeiro instante, com os raios físicos.
+Cilindros 2D mantêm a espessura da camada. IDs, raios e velocidades ficam disponíveis
+nos dados DEM, e a animação acompanha os tempos gravados. O script também pode ser
+executado por **Tools → Python Shell → Run Script** no ParaView; abrir apenas o
+arquivo `case.foam` carrega somente o fluido.
+
+A exportação DEM mantém todos os quadros do dump, mesmo quando o CFD foi
+reconstruído com **Somente o último** ou **Amostra**. Havendo a série MPI completa,
+a cena seleciona **Decomposed Case** automaticamente para animar também o fluido.
+A reprodução inicia no primeiro quadro e termina no último passo salvo; quadros
+DEM posteriores ao estado CFD concluído não são incluídos.

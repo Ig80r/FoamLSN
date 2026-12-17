@@ -6,6 +6,7 @@ from bisect import bisect_right
 from tkinter import ttk
 
 from .field_data import FittedMesh, Grid, PlanarMesh, field_data, field_times
+from .case_fields import CaseFields
 from .navigation import Camera, wheel_steps
 from .project import BODY_FITTED_ADAPTIVE_METHODS, Project
 from .raster import PlanarRaster
@@ -49,6 +50,13 @@ QUANTITIES = {
     "Dissipação ε": ("epsilon", "m²/s³"),
     "Frequência ω": ("omega", "1/s"),
     "Viscosidade turbulenta": ("nut", "m²/s"),
+    'Viscosidade modificada SA':('nuTilda','m²/s'),
+    'Energia turbulenta kt':('kt','m²/s²'),
+    'Energia laminar kl':('kl','m²/s²'),
+    'Intermitência γ':('gammaInt','adimensional'),
+    'Reynolds de transição Reθ':('ReThetat','adimensional'),
+    'Razão de tensões φ':('phit','adimensional'),
+    'Flutuação normal v²':('v2','m²/s²'),
 }
 
 
@@ -115,7 +123,17 @@ class ResidualPlot(tk.Canvas):
             pad = (ceil - floor) * .06 or abs(floor) * .06 or .01
             lower, upper = floor - pad, ceil + pad
         data_end = end if end > begin else begin + 1
-        left, top, right, bottom = 70, 77, width - 32, height - 64
+        legend_x,legend_y=23,53
+        legend={}
+        for field,points in series.items():
+            if not points:continue
+            span=35+max(28,len(field)*8)
+            if legend_x+span>width-20 and legend_x>23:
+                legend_x=23;legend_y+=18
+            legend[field]=(legend_x,legend_y)
+            legend_x+=span
+        left, top, right, bottom = 70, max(77,legend_y+24), width - 32, height - 64
+        if bottom<=top+20:return
 
         def draw_point(step, exponent):
             return (left + (step - begin) / (data_end - begin) * (right - left),
@@ -142,20 +160,19 @@ class ResidualPlot(tk.Canvas):
             self.create_line(left, y, right, y, fill=text, dash=(4, 4))
             self.create_text(right - 6, y - 5 if y > top + 12 else y + 17, anchor="se",
                              text=f"{'Tolerância' if logarithmic else 'Alvo'} {self.tolerance:.2g}", fill=text)
-        legend_x = 23
         for index, (field, points) in enumerate(series.items()):
             if not points:
                 continue
-            shade = SERIES.get(field, tuple(SERIES.values())[index])
+            shade = SERIES.get(field, tuple(SERIES.values())[index%len(SERIES)])
             pixels = [draw_point(*point) for point in points]
             if len(pixels) > 1:
                 self.create_line(*(coordinate for point in pixels for coordinate in point), fill=shade, width=2)
             else:
                 x, y = pixels[0]
                 self.create_oval(x - 3, y - 3, x + 3, y + 3, fill=shade, outline="")
-            self.create_line(legend_x, 53, legend_x + 19, 53, fill=shade, width=3)
-            self.create_text(legend_x + 25, 53, text=field, anchor="w", fill=text)
-            legend_x += 35 + max(28, len(field) * 8)
+            legend_x,legend_y=legend[field]
+            self.create_line(legend_x, legend_y, legend_x + 19, legend_y, fill=shade, width=3)
+            self.create_text(legend_x + 25, legend_y, text=field, anchor="w", fill=text)
 
 
 class FieldViewer(ttk.Frame):
@@ -163,6 +180,7 @@ class FieldViewer(ttk.Frame):
         super().__init__(parent)
         self.dark = True
         self.case = None
+        self.fields = None
         self.latest = None
         self.native_volume = False
         self.native_planar = False
@@ -300,6 +318,7 @@ class FieldViewer(ttk.Frame):
             return
         self.pause()
         self.case, self.latest = case, latest
+        self.fields = None
         self.native_volume, self.markers = native_volume, markers
         self.native_planar = native_planar
         self.skip_initial = skip_initial
@@ -454,13 +473,14 @@ class FieldViewer(ttk.Frame):
             native = self.native_volume or self.native_planar
             project = None if native else Project.load(self.case / "input.json")
             self.transient = native or project.flow.transient
-            times = field_times(self.case)
+            self.fields=CaseFields(self.case,decomposed=True if project and project.flow.decomposed_results else None)
+            times = self.fields.times
             if self.skip_initial or (project and project.flow.selected_reconstruction):
                 times = [time for time in times if float(time) > 0]
             if not times:
                 raise ValueError("Nenhum instante contém campos U e p.")
             available = [label for label, (field, _) in QUANTITIES.items()
-                         if field in ("|U|", "Ux", "Uy", "Uz", "p") or (self.case / times[-1] / field).is_file()]
+                         if field in ("|U|", "Ux", "Uy", "Uz", "p") or self.fields.has_field(times[-1],field)]
             self.quantities.configure(values=available)
             if self.quantity.get() not in available:
                 self.quantity.set(available[0])
@@ -485,7 +505,7 @@ class FieldViewer(ttk.Frame):
                 depth = 1
             elif project.flow.adaptive:
                 self.adaptive_mesh_type = (
-                    FittedMesh if project.mesh.method in BODY_FITTED_ADAPTIVE_METHODS else PlanarMesh
+                    FittedMesh if project.mesh.method in BODY_FITTED_ADAPTIVE_METHODS or project.refinement_regions or project.mesh.refine_outer_walls else PlanarMesh
                 )
                 mesh = self.case / "constant/polyMesh"
                 for time in times:
@@ -494,7 +514,7 @@ class FieldViewer(ttk.Frame):
                         mesh = candidate
                     self.meshes[time] = mesh
                 depth = 1
-            elif project.mesh.method in ("ogrid", "local", "snappy2d", "gmsh"):
+            elif project.mesh.method in ("ogrid", "local", "snappy2d", "gmsh") or project.refinement_regions or project.mesh.refine_outer_walls:
                 self.grid = FittedMesh.load(self.case / "constant/polyMesh")
                 depth = 1
             else:
@@ -522,7 +542,7 @@ class FieldViewer(ttk.Frame):
                 self.grid = self.adaptive_mesh_type.load(self.meshes[key[0]])
                 self.mesh_path = self.meshes[key[0]]
             if self.cache is None or self.cache[0] != key:
-                self.cache = key, field_data(self.case, key[0], self.grid, key[1])
+                self.cache = key, field_data(self.case, key[0], self.grid, key[1],reader=self.fields)
             values = self.cache[1]
             self.values = self.grid.slice(values, int(self.layer.get()) - 1) if isinstance(self.grid, Grid) else values
             self.color_cache = None
@@ -619,7 +639,7 @@ class FieldViewer(ttk.Frame):
         key = time, layer, self.stream_options, self.seed_positions
         if self.stream_key == key:
             return
-        vectors = internal_values(self.case / time / "U", "vector", self.grid.count, vectors=True)
+        vectors = self.fields.read(time,'U','vector',self.grid.count,vectors=True)
         if isinstance(self.grid, Grid):
             vectors = self.grid.slice(vectors, int(layer) - 1)
         x0, y0, _ = self.grid.low
@@ -889,7 +909,7 @@ class FieldViewer(ttk.Frame):
         if mode == "Linhas 3D":
             trace_key = self.time.get(), key[1]
             if self.volume_trace_key != trace_key:
-                vectors = internal_values(self.case / trace_key[0] / "U", "vector", self.grid.count, vectors=True)
+                vectors = self.fields.read(trace_key[0],'U','vector',self.grid.count,vectors=True)
                 self.volume.polylines = self.grid.streamlines(vectors, key[1])
                 self.volume_trace_key = trace_key
             self.volume.surface = self.volume.legend = None

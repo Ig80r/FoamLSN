@@ -20,6 +20,8 @@ class cylinderVoidFraction : public voidFractionModel
 
     std::vector<Footprint> footprints_;
     mutable double** volumes_ = nullptr;
+    vector periodicLengths_;
+    vector periodicLow_;
 
 public:
     TypeName("cylinderVoidFraction");
@@ -27,7 +29,9 @@ public:
     cylinderVoidFraction(const dictionary& dict, cfdemCloud& cloud)
     :
         voidFractionModel(dict, cloud),
-        footprints_(cloud.mesh().nCells())
+        footprints_(cloud.mesh().nCells()),
+        periodicLengths_(dict.subDict(typeName + "Props").lookupOrDefault<vector>("periodicLengths",vector::zero)),
+        periodicLow_(dict.subDict(typeName + "Props").lookupOrDefault<vector>("periodicLow",cloud.mesh().bounds().min()))
     {
         maxCellsPerParticle_ = readLabel(dict.subDict(typeName + "Props").lookup("maxCellsPerParticle"));
         const fvMesh& mesh = cloud.mesh();
@@ -93,6 +97,15 @@ public:
         return pointInParticle(index, centre, point, 1);
     }
 
+    vector leverArm(const vector& point, const vector& centre) const
+    {
+        vector delta=point-centre;
+        for (int axis=0;axis<2;++axis)
+            if (periodicLengths_[axis]>0)
+                delta[axis]-=std::round(delta[axis]/periodicLengths_[axis])*periodicLengths_[axis];
+        return delta;
+    }
+
     double volume(int index, int slot) const
     {
         return volumes_[index][slot];
@@ -119,15 +132,33 @@ public:
             if (radius > 0)
             {
                 const scalar particleVolume = Foam::constant::mathematical::pi*sqr(radius)*thickness;
+                std::vector<FoamLSN::Point2> images{{p.x(),p.y()}};
+                for (int axis=0;axis<2;++axis)
+                {
+                    const scalar length=periodicLengths_[axis];
+                    if (length<=0) continue;
+                    scalar shift=0;
+                    if (p[axis]-radius<periodicLow_[axis]) shift=length;
+                    else if (p[axis]+radius>periodicLow_[axis]+length) shift=-length;
+                    if (!shift) continue;
+                    const std::size_t size=images.size();
+                    for (std::size_t j=0;j<size;++j)
+                    {
+                        auto image=images[j];
+                        if (axis==0) image.x+=shift; else image.y+=shift;
+                        images.push_back(image);
+                    }
+                }
                 forAll(mesh.V(), cellI)
                 {
                     const Footprint& cell = footprints_[cellI];
-                    if (p.x()+radius <= cell.minX || p.x()-radius >= cell.maxX ||
-                        p.y()+radius <= cell.minY || p.y()-radius >= cell.maxY)
+                    scalar area=0;
+                    for (const auto& image:images)
                     {
-                        continue;
+                        if (image.x+radius <= cell.minX || image.x-radius >= cell.maxX ||
+                            image.y+radius <= cell.minY || image.y-radius >= cell.maxY) continue;
+                        area+=FoamLSN::circleOverlap(cell.polygon,image,radius);
                     }
-                    const scalar area = FoamLSN::circleOverlap(cell.polygon, {p.x(), p.y()}, radius);
                     if (area <= 1e-12*min(cell.area, particleVolume/thickness))
                     {
                         continue;
@@ -200,7 +231,7 @@ public:
                 const scalar volume = cylinder_.volume(index, slot);
                 const vector drag = volume*forceDensity[cellI];
                 force += drag - volume*density[cellI]*gravity_.value();
-                const vector arm = velocity_.mesh().C()[cellI] - centre;
+                const vector arm = cylinder_.leverArm(velocity_.mesh().C()[cellI],centre);
                 torque += (arm ^ drag).z();
             }
             force.z() = 0;

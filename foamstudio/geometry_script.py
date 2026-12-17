@@ -41,6 +41,21 @@ def particles(project):
     return [(x, box.height / 2, box.depth / 2) for x in xs]
 '''
 
+INSERTION_TEMPLATE = '''"""Inserção programada: metros, segundos e passos DEM.
+Importe em Física → Inserção de partículas → Importar Python.
+Cada evento pode definir step OU time_s, position e velocity (m/s).
+O Python roda uma vez; o plano resultante é salvo no projeto.
+"""
+
+def insertion(project):
+    box = project.geometry
+    # Dez partículas por segundo durante um segundo, com velocidade inicial.
+    for i in range(10):
+        yield {"time_s": i / 10,
+               "position": (box.length * .2, box.height * .75, box.depth / 2),
+               "velocity": (.1, 0., 0.)}
+'''
+
 
 def run_geometry_script(script, project, emit, cancel, *, workspace):
     return run_project_script(script, project, emit, cancel, workspace=workspace)
@@ -83,13 +98,35 @@ def _main(script, source, destination, mode="geometry"):
     code = runpy.run_path(script)
     project = Project.load(Path(source))
     if mode == "particles":
+        schedule = code.get("insertion")
+        if callable(schedule):
+            from decimal import Decimal, ROUND_CEILING
+            dt = Decimal(str(project.flow.delta_t)) / (project.dem or DemSettings()).substeps
+            events = []
+            for row in schedule(project):
+                if ("step" in row) == ("time_s" in row):
+                    raise ValueError("Cada evento deve informar step OU time_s.")
+                if "step" in row:
+                    step = row["step"]
+                else:
+                    time = Decimal(str(row["time_s"]))
+                    if not time.is_finite() or time < 0:
+                        raise ValueError("O tempo de inserção deve ser finito e não negativo.")
+                    step = int((time / dt).to_integral_value(rounding=ROUND_CEILING))
+                events.append((step, tuple(row["position"]), tuple(row.get("velocity", (0., 0., 0.)))))
+                if len(events) > 100000:
+                    raise ValueError("O script excedeu 100000 eventos. Divida o plano de inserção.")
+            dem = replace(project.dem or DemSettings(), insertion_mode="script", insertion_events=tuple(events))
+            replace(project, dem=dem).save(Path(destination))
+            return
         builder = code.get("particles")
         if not callable(builder):
             raise ValueError("Defina a função particles(project) no script.")
         points = tuple(builder(project))
         if not points:
             raise ValueError("O script deve gerar ao menos uma posição DEM.")
-        dem = replace(project.dem or DemSettings(), positions_m=points, use_positions=True)
+        dem = replace(project.dem or DemSettings(), positions_m=points, use_positions=True,
+                      insertion_mode="initial", insertion_pattern="mesh", insertion_events=())
         replace(project, dem=dem).save(Path(destination))
         return
     builder = code.get("build")

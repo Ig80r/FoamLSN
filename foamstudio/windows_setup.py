@@ -223,8 +223,10 @@ def provision_cfdem(payload, options, distro, status):
         status("Preparando o CFD–DEM no Ubuntu. A primeira compilação pode demorar. "
                "Use a janela do terminal se o sudo solicitar a senha.")
         if interactive(arguments):
-            raise OSError("A instalação do CFD–DEM falhou. Consulte "
-                          "~/.local/share/foamlsn/cfdem-6/install.log no Ubuntu.")
+            _, details = command([options.wsl, "-d", distro, "--exec", "bash", "-c",
+                                  'tail -n 22 -- "$HOME/.local/share/foamlsn/cfdem-6/install.log"'], timeout=15)
+            raise OSError("A instalação do CFD–DEM falhou. Log: "
+                          "~/.local/share/foamlsn/cfdem-6/install.log\n\n" + details)
         code, profile = command([*arguments, "--locate"], timeout=60)
     if code or not profile.splitlines() or not profile.splitlines()[-1].startswith("/"):
         raise OSError("O instalador não conseguiu confirmar o perfil CFD–DEM no Ubuntu selecionado.")

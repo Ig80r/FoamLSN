@@ -12,15 +12,36 @@ from .fluids import validate_rheology
 from .planar import edges, inside, intersections
 from .surfaces import section
 from .periodic import validate_pairs
+from .flow_models import FLOW_CATALOG, FLOW_MODELS, RAS_MODELS, LES_MODELS, FLOW_REGIMES
 
 GMSH_ALGORITHMS = {"auto": ("Automático", 2), "delaunay": ("Delaunay", 5),
                    "frontal": ("Frontal-Delaunay", 6), "adapt": ("MeshAdapt", 1),
                    "bamg": ("BAMG", 7), "quads": ("Frontal para quadrângulos", 8)}
-MESH_METHODS = {"gmsh": "Gmsh 2D", "gmsh3d": "Gmsh 3D · tetraedros", "uniform": "Cartesiana uniforme", "graded": "Hexaédrica graduada",
+MESH_METHODS = {"gmsh": "Gmsh 2D · triangular", "gmsh_quad": "Gmsh 2D · quadrangular dominante", "gmsh_bamg": "Gmsh 2D · adaptativa BAMG",
+                "gmsh3d": "Gmsh 3D · tetraedros", "uniform": "Cartesiana uniforme", "graded": "Hexaédrica graduada",
                 "local": "Refino local 2D · perto dos objetos",
                 "snappy2d": "snappyHexMesh · seção 2D",
                 "ogrid": "O-grid 2D · ajustada ao contorno", "snappy": "snappyHexMesh 3D",
-                "external": "Gmsh · arquivo importado"}
+                "external": "Importada · preservar células", "external_tri": "Importada · regerar triangular",
+                "external_quad": "Importada · regerar quadrangular", "external_bamg": "Importada · regerar com BAMG"}
+
+MESH_PRESETS = {
+    "gmsh_quad": ("gmsh", "frontal", True, False), "gmsh_bamg": ("gmsh", "bamg", False, False),
+    "external_tri": ("external", "delaunay", False, True), "external_quad": ("external", "frontal", True, True),
+    "external_bamg": ("external", "bamg", False, True),
+}
+
+
+def mesh_backend(method):
+    return MESH_PRESETS.get(method,(method,))[0]
+
+
+def mesh_choice(mesh):
+    if mesh.method == "external" and mesh.remesh_import:
+        return "external_quad" if mesh.gmsh_quads else "external_bamg" if mesh.gmsh_algorithm == "bamg" else "external_tri"
+    if mesh.method == "gmsh":
+        return "gmsh_quad" if mesh.gmsh_quads else "gmsh_bamg" if mesh.gmsh_algorithm == "bamg" else "gmsh"
+    return mesh.method
 
 
 LEGACY_PLANAR_METHODS = ("local", "ogrid")
@@ -30,19 +51,35 @@ ADAPTIVE_METHODS = ("uniform", "graded", *BODY_FITTED_ADAPTIVE_METHODS)
 
 def mesh_methods(planar, *, imported=False, legacy=None):
     if imported:
-        return {"external": MESH_METHODS["external"]}
-    keys = (*BODY_FITTED_ADAPTIVE_METHODS, "uniform", "graded") if planar else ("gmsh3d", "uniform", "graded", "snappy")
-    if planar and legacy in LEGACY_PLANAR_METHODS:
-        keys += (legacy,)
+        keys = ("external", "external_tri", "external_quad", "external_bamg") if planar else ("external",)
+        return {key:MESH_METHODS[key] for key in keys}
+    keys = ("gmsh", "gmsh_quad", "gmsh_bamg", "snappy2d", "uniform", "graded", "local", "ogrid") if planar else ("gmsh3d", "uniform", "graded", "snappy")
     return {key: MESH_METHODS[key] for key in keys}
 
 
-FLOW_MODELS = {
-    "laminar": "Laminar", "sst": "k-ω SST", "ke": "k-ε padrão", "realizable": "k-ε realizável",
-    "rng": "k-ε RNG", "ko": "k-ω padrão",
-}
-RAS_MODELS = {"sst": "kOmegaSST", "ke": "kEpsilon", "realizable": "realizableKE", "rng": "RNGkEpsilon", "ko": "kOmega"}
-FLOW_REGIMES = {"steady", "transient", *RAS_MODELS, *(model + "_transient" for model in RAS_MODELS)}
+@dataclass(frozen=True)
+class Gravity:
+    enabled: bool = True
+    axis: str = "-Y"
+    acceleration: float = 9.81
+
+    def __post_init__(self):
+        if type(self.enabled) is not bool or self.axis not in ("-X", "+X", "-Y", "+Y", "-Z", "+Z"):
+            raise ValueError("Selecione a ativação e a direção da gravidade.")
+        if (type(self.acceleration) not in (int, float) or not math.isfinite(self.acceleration)
+                or self.acceleration <= 0):
+            raise ValueError("A intensidade da gravidade deve ser positiva e finita, em m/s².")
+
+    @property
+    def vector(self):
+        return tuple(((-1 if self.axis[0] == "-" else 1) * self.acceleration)
+                     if self.enabled and axis == self.axis[1] else 0.0 for axis in "XYZ")
+
+    def validate_dimension(self, planar):
+        if planar and self.enabled and self.axis[1] == "Z":
+            raise ValueError("Em 2D no plano XY, use gravidade em X ou Y. Para usar Z, selecione um projeto 3D.")
+
+
 @dataclass(frozen=True)
 class Box:
     length: float = 1.0
@@ -75,8 +112,21 @@ class Resolution:
     gmsh_size: float = 0.0
     gmsh_wall_size: float = 0.0
     gmsh_quads: bool = False
+    remesh_import: bool = False
+    refine_obstacles: bool = True
+    refine_outer_walls: bool = False
+    outer_wall_size: float = 0.0
+    outer_wall_band: float = 0.025
 
     def __post_init__(self):
+        if self.method in MESH_PRESETS:
+            for name,value in zip(("method","gmsh_algorithm","gmsh_quads","remesh_import"),MESH_PRESETS[self.method]):
+                object.__setattr__(self,name,value)
+        if any(type(value) is not bool for value in (self.remesh_import,self.refine_obstacles,self.refine_outer_walls)):
+            raise ValueError("Selecione as opções de refino de paredes e de remalhamento.")
+        if (type(self.outer_wall_size) not in (int,float) or not math.isfinite(self.outer_wall_size) or self.outer_wall_size < 0 or
+                type(self.outer_wall_band) not in (int,float) or not math.isfinite(self.outer_wall_band) or self.outer_wall_band <= 0):
+            raise ValueError("Informe tamanho de parede não negativo e faixa de refino positiva.")
         if any(type(value) is not int or value < 1 for value in (self.nx, self.ny, self.nz)):
             raise ValueError("O número de células por eixo deve ser um inteiro positivo.")
         if self.method not in MESH_METHODS:
@@ -104,7 +154,23 @@ class Resolution:
             raise ValueError("No Gmsh, use tamanhos positivos ou zero para automático.")
 
 
-RECONSTRUCTION_MODES = {"all": "Todos os tempos", "sample": "Quantidade de quadros", "latest": "Somente o último"}
+@dataclass(frozen=True)
+class RefinementRegion:
+    shape: Solid
+    cell_size: float = 0.002
+    transition: float = 0.0
+    enabled: bool = True
+
+    def __post_init__(self):
+        if not isinstance(self.shape,Solid) or self.shape.kind not in ("rectangle","circle","ellipse"):
+            raise ValueError("A região de refino deve ser um retângulo, círculo ou elipse.")
+        if (type(self.cell_size) not in (int,float) or not math.isfinite(self.cell_size) or self.cell_size <= 0 or
+                type(self.transition) not in (int,float) or not math.isfinite(self.transition) or self.transition < 0 or
+                type(self.enabled) is not bool):
+            raise ValueError("Use tamanho de célula positivo e transição não negativa na região de refino.")
+
+
+RECONSTRUCTION_MODES = {"decomposed": "Sem juntar · leitura direta MPI", "all": "Juntar todos os tempos", "sample": "Juntar uma amostra", "latest": "Juntar somente o último"}
 
 
 @dataclass(frozen=True)
@@ -157,6 +223,8 @@ class Flow:
             raise ValueError("Informe um número inteiro positivo de iterações, no intervalo de 32 bits.")
         if self.regime not in FLOW_REGIMES:
             raise ValueError("Selecione um regime de escoamento.")
+        if self.model.transient_only and not self.transient:
+            raise ValueError(f'{self.model.name} requer regime transiente.')
         if type(self.cores) is not int or self.cores < 1 or type(self.use_gpu) is not bool:
             raise ValueError("Informe um número de núcleos inteiro e positivo.")
         if any(type(value) not in (int, float) or not math.isfinite(value) or value <= 0
@@ -183,6 +251,8 @@ class Flow:
             raise ValueError("Informe intervalo, limite de passagens e limiar positivos para a malha adaptativa.")
         if self.adaptive and self.regime != "transient":
             raise ValueError("A malha adaptativa requer o regime laminar transiente.")
+        if self.adaptive and self.decomposed_results:
+            raise ValueError('A leitura direta MPI requer malha fixa.')
         if (type(self.adapt_refine_percent) not in (int, float)
                 or not 0 < self.adapt_refine_percent <= 100):
             raise ValueError("Informe um limite de células a refinar maior que 0% e de até 100%.")
@@ -200,19 +270,35 @@ class Flow:
 
     @property
     def courant_controlled(self):
-        return self.transient and self.ras_model is not None and self.max_courant > 0
+        return self.transient and self.turbulent and self.max_courant > 0
 
     @property
     def selected_reconstruction(self):
-        return self.transient and self.cores > 1 and self.reconstruction != "all"
+        return self.transient and self.cores > 1 and self.reconstruction in ('latest','sample')
+
+    @property
+    def decomposed_results(self):
+        return self.cores>1 and self.reconstruction=='decomposed'
 
     @property
     def ras_model(self):
         return RAS_MODELS.get(self.regime.removesuffix("_transient"))
 
     @property
+    def model(self):
+        return FLOW_CATALOG[self.regime.removesuffix('_transient') if self.regime not in ('steady','transient') else 'laminar']
+
+    @property
+    def turbulent(self):
+        return self.model.simulation_type!='laminar'
+
+    @property
+    def les_model(self):
+        return LES_MODELS.get(self.regime.removesuffix('_transient'))
+
+    @property
     def turbulence_dissipation(self):
-        return "omega" if self.ras_model in ("kOmega", "kOmegaSST") else "epsilon"
+        return 'omega' if 'omega' in self.model.fields else 'epsilon'
 
 
 @dataclass(frozen=True)
@@ -227,6 +313,18 @@ class DemSettings:
     exit_patches: tuple[str, ...] | None = None
     use_positions: bool = True
     coupling: str = "auto"
+    insertion_pattern: str = "mesh"
+    insertion_mode: str = "initial"
+    insertion_rate: float = 10.0
+    insertion_every: int = 100
+    insertion_batch: int = 1
+    insertion_start: int = 0
+    insertion_origin_m: tuple = ()
+    insertion_extent_m: tuple = (.01, .01, .01)
+    insertion_axis: int = 0
+    insertion_velocity: tuple = (0., 0., 0.)
+    insertion_seed: int = 104729
+    insertion_events: tuple = ()
 
     def __post_init__(self):
         if not all(math.isfinite(value) and value > 0 for value in (self.diameter_um, self.density)):
@@ -246,6 +344,34 @@ class DemSettings:
             raise ValueError("Selecione o modo de inserção das partículas.")
         if self.coupling not in ("auto", "one_way", "two_way", "resolved"):
             raise ValueError("Selecione um regime de acoplamento CFD–DEM válido.")
+        if self.insertion_pattern not in ("mesh", "line", "cloud") or self.insertion_mode not in (
+                "initial", "per_second", "per_steps", "script"):
+            raise ValueError("Selecione um padrão e uma programação de inserção válidos.")
+        if not math.isfinite(self.insertion_rate) or self.insertion_rate <= 0:
+            raise ValueError("A taxa de inserção deve ser positiva e finita.")
+        for value, minimum in ((self.insertion_every, 1), (self.insertion_batch, 1),
+                               (self.insertion_start, 0), (self.insertion_seed, 1)):
+            if type(value) is not int or value < minimum:
+                raise ValueError("Passos, lote e semente devem ser inteiros válidos.")
+        for name in ("insertion_origin_m", "insertion_extent_m", "insertion_velocity"):
+            vector = tuple(getattr(self, name))
+            if (len(vector) != 3 and not (name == "insertion_origin_m" and not vector)
+                    or any(type(v) not in (int, float) or not math.isfinite(v) for v in vector)):
+                raise ValueError("Use três coordenadas finitas para origem, tamanho e velocidade de inserção.")
+            object.__setattr__(self, name, vector)
+        if min(self.insertion_extent_m) < 0 or self.insertion_axis not in (0, 1, 2):
+            raise ValueError("Informe extensões não negativas e um eixo de linha válido.")
+        events = []
+        for step, point, velocity in self.insertion_events:
+            if (type(step) is not int or step < 0 or len(point) not in (2, 3) or len(velocity) != 3
+                    or any(type(v) not in (int, float) or not math.isfinite(v) for v in (*point, *velocity))):
+                raise ValueError("Cada evento precisa de passo DEM não negativo, posição e velocidade finitas.")
+            events.append((step, tuple(point), tuple(velocity)))
+        object.__setattr__(self, "insertion_events", tuple(sorted(events, key=lambda event: event[0])))
+        if self.insertion_mode == "script":
+            if not events:
+                raise ValueError("Importe um script que defina eventos de inserção.")
+            object.__setattr__(self, "particles", len(events))
         if not points:
             object.__setattr__(self, "use_positions", True)
         if self.positions_for_insertion:
@@ -258,7 +384,7 @@ class DemSettings:
 
     @property
     def positions_for_insertion(self):
-        return self.positions_m if self.use_positions else ()
+        return self.positions_m if self.use_positions and self.insertion_pattern == "mesh" and self.insertion_mode != "script" else ()
 
 
 @dataclass(frozen=True)
@@ -275,8 +401,34 @@ class Project:
     external: dict | None = None
     patch_pairs: tuple = ()
     dem: DemSettings | None = None
+    gravity: Gravity | None = None
+    refinement_regions: tuple = ()
 
     def __post_init__(self):
+        if self.gravity is not None and not isinstance(self.gravity, Gravity):
+            raise ValueError("Configuração de gravidade inválida.")
+        if self.gravity is None:
+            object.__setattr__(self,"gravity",Gravity(enabled=self.dem is not None))
+        self.gravity_settings.validate_dimension(self.geometry.planar)
+        if self.geometry.planar and self.flow.model.three_dimensional:
+            raise ValueError(f'{self.flow.model.name} requer geometria 3D e regime transiente; não use uma lâmina 2D.')
+        regions = tuple(self.refinement_regions)
+        if regions and not self.geometry.planar:
+            raise ValueError("As regiões de refinamento deste editor requerem um projeto 2D.")
+        for region in regions:
+            if not isinstance(region,RefinementRegion):
+                raise ValueError("Região de refino inválida.")
+            if self.external is None:
+                region.shape.check_domain(self.geometry)
+            if self.mesh.method == "ogrid" and region.enabled:
+                raise ValueError("Para regiões de refino livres, selecione Gmsh ou Refino local. O-grid usa camadas radiais.")
+            if self.mesh.method == "external" and not self.mesh.remesh_import and region.enabled:
+                raise ValueError("Selecione uma opção Importada → regerar para aplicar regiões de refino.")
+        object.__setattr__(self,"refinement_regions",regions)
+        if self.mesh.refine_outer_walls and self.mesh.method=='ogrid':
+            raise ValueError("O-grid usa os controles de camadas radiais. Para refinar paredes externas, selecione Gmsh ou Refino local.")
+        if self.mesh.refine_outer_walls and self.mesh.method=='external' and self.geometry.planar and not self.mesh.remesh_import:
+            raise ValueError("Selecione uma opção Importada → regerar para refinar as paredes externas.")
         object.__setattr__(self, "patch_pairs", validate_pairs(self.patch_pairs))
         if not isinstance(self.name, str) or not self.name.strip():
             raise ValueError("Informe um nome para o projeto.")
@@ -342,7 +494,10 @@ class Project:
                        Profile(**data["profile"]) if data.get("profile") else None,
                        tuple(Part(Solid(**item["shape"]), item["role"]) for item in data.get("parts", ())),
                        tuple(data.get("volume_roles", ())), data.get("external"), tuple(data.get("patch_pairs", ())),
-                       DemSettings(**data["dem"]) if data.get("dem") is not None else None)
+                       DemSettings(**data["dem"]) if data.get("dem") is not None else None,
+                       Gravity(**data["gravity"]) if data.get("gravity") is not None else None,
+                       tuple(RefinementRegion(Solid(**row["shape"]),row["cell_size"],row.get("transition",0),row.get("enabled",True))
+                             for row in data.get("refinement_regions",())))
         except (KeyError, TypeError, UnicodeError, json.JSONDecodeError) as error:
             raise ValueError(f"Arquivo de projeto inválido: {path.name}") from error
 
@@ -350,12 +505,20 @@ class Project:
         data = asdict(self)
         if self.dem is None:
             del data["dem"]
+        if self.gravity is None:
+            del data["gravity"]
         write_json(path, {"schema": 1, **data})
+
+    @property
+    def gravity_settings(self):
+        # Preserve old cases: settling uses -Y; standalone CFD had no body force.
+        return self.gravity
 
     def same_mesh(self, other) -> bool:
         types = tuple(PATCH_TYPES[role] for role in self.boundaries.active(self.geometry.planar))
         old_types = tuple(PATCH_TYPES[role] for role in other.boundaries.active(other.geometry.planar))
         return (self.geometry == other.geometry and self.mesh == other.mesh and self.solids == other.solids
+                and self.refinement_regions == other.refinement_regions
                 and self.patch_pairs == other.patch_pairs and types == old_types and self.profile == other.profile and self.external == other.external
                 and (self.mesh.method not in ("gmsh3d", "snappy") or
                      (self.parts, self.volume_roles) == (other.parts, other.volume_roles)))

@@ -9,8 +9,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .adaptive_planar import PlanarLevel, remap_fields
+from .run_control import stopping
 from .backend import Cancelled
-from .field_data import PlanarMesh, processor_results, read_items, sample_frame_indices, transient_frames
+from .field_data import PlanarMesh, field_times, processor_results, read_items, sample_frame_indices, transient_frames
 from .mesh import POLYMESH_FILES, dictionary_header, prepare_xy_refinement, run_case_command
 from .project import BODY_FITTED_ADAPTIVE_METHODS
 from .quality import parse_check_mesh
@@ -140,17 +141,17 @@ def adaptive_directory(case, prefix):
         yield case / Path(directory).name
 
 
-def run_adaptive(case, project, backend, emit, cancel, solve):
+def run_adaptive(case, project, backend, emit, cancel, solve, *, stop=None):
     with adaptive_directory(case, "checkpoints-") as scratch:
-        return _run_adaptive(case, project, backend, emit, cancel, solve, scratch)
+        return _run_adaptive(case, project, backend, emit, cancel, solve, scratch, stop=stop)
 
 
-def _run_adaptive(case, project, backend, emit, cancel, solve, scratch):
+def _run_adaptive(case, project, backend, emit, cancel, solve, scratch, *, stop=None):
     flow = project.flow
     mesh = case / "constant/polyMesh"
     displayed_mesh = mesh
     last_displayed_topology = mesh
-    base = PlanarLevel.load(mesh) if project.mesh.method in BODY_FITTED_ADAPTIVE_METHODS else None
+    base = PlanarLevel.load(mesh) if project.mesh.method in BODY_FITTED_ADAPTIVE_METHODS or project.refinement_regions or project.mesh.refine_outer_walls else None
     topology = base if base is not None else PlanarMesh.load(mesh)
     control = (case / "system/controlDict").read_text(encoding="ascii")
     checkpoint, step, passes = "0", 0, 0
@@ -183,7 +184,10 @@ def _run_adaptive(case, project, backend, emit, cancel, solve, scratch):
                 refined = refine(stage, checkpoint, case, topology, backend, emit, cancel, flow)
             if selected is None:
                 solve(stage, checkpoint)
-                times = transient_frames(stage, flow.delta_t, step, next_step)
+                times = ([time for time in field_times(stage) if float(time) > float(checkpoint)] if stopping(stop)
+                         else transient_frames(stage, flow.delta_t, step, next_step))
+                if not times:
+                    raise RuntimeError("A simulação parou sem gravar um novo passo completo.")
                 visible = times
             else:
                 indices = []
@@ -191,10 +195,10 @@ def _run_adaptive(case, project, backend, emit, cancel, solve, scratch):
                     indices.append(next_selected - step)
                     next_selected = next(selection, None)
                 times = solve(stage, checkpoint, frame_indices=indices)
-                if not math.isclose(float(times[-1]), next_step * flow.delta_t,
+                if not stopping(stop) and not math.isclose(float(times[-1]), next_step * flow.delta_t,
                                      rel_tol=0, abs_tol=flow.delta_t * 1e-4):
                     raise RuntimeError("A reconstrução não gravou o tempo final do bloco adaptativo.")
-                visible = times if next_step - step - 1 in indices else times[:-1]
+                visible = times if stopping(stop) or next_step - step - 1 in indices else times[:-1]
                 archive = case / "decomposed" / f"ate_{times[-1]}"
                 archive.mkdir(parents=True)
                 for rank in processor_results(stage):
@@ -214,6 +218,8 @@ def _run_adaptive(case, project, backend, emit, cancel, solve, scratch):
                 displayed_mesh = case / visible[0] / "polyMesh"
                 shutil.copytree(mesh, displayed_mesh)
                 last_displayed_topology = mesh
+            if stopping(stop):
+                return topology.count, displayed_mesh
             checkpoint, step = times[-1], next_step
             if checkpoint in visible:
                 checkpoint_source = case / checkpoint

@@ -16,6 +16,7 @@ from .geometry import FACE_NAMES, PATCH_TYPES, foam_vector
 from .gmsh_mesh import generate_gmsh
 from .gmsh_import import generate_import
 from .local_refine import cells_near_walls
+from .refinement import additional_cells
 from .ogrid import mesh_contents
 from .project import Project, mesh_methods, write_json
 from .quality import parse_check_mesh
@@ -178,8 +179,9 @@ def prepare_case(case: Path, project: Project) -> None:
                                                legacy=project.mesh.method):
         dimension = "3D" if project.geometry.planar else "2D"
         raise ValueError(f"O método de malha selecionado só aceita geometrias {dimension}.")
-    if project.mesh.method == "local" and (not project.geometry.planar or not project.solids):
-        raise ValueError("Refino local requer um domínio 2D com pelo menos um obstáculo.")
+    if project.mesh.method == "local" and (not project.geometry.planar or not (
+            project.solids or project.refinement_regions or project.mesh.refine_outer_walls)):
+        raise ValueError("Refino local requer um domínio 2D com obstáculos, paredes refinadas ou regiões de refino.")
     slab = project.mesh.method == "snappy2d"
     if slab:
         if not project.geometry.planar or not project.solids or min(project.mesh.nx, project.mesh.ny) < 2:
@@ -210,7 +212,7 @@ def prepare_case(case: Path, project: Project) -> None:
         if slab and solid.kind != "circle":
             surfaces = case / "constant" / "triSurface"
             surfaces.mkdir(parents=True, exist_ok=True)
-            write_stl(surfaces / f"solid_{index}.stl", replace(project.geometry, depth=slab_depth(project)),
+            write_stl(surfaces / f"solid_{index}.stl", solid, replace(project.geometry, depth=slab_depth(project)),
                       samples=128, padding=1.0)
         elif project.mesh.method == "snappy" and analytic_surface(solid, project.geometry, f"solid_{index}"):
             continue
@@ -221,6 +223,12 @@ def prepare_case(case: Path, project: Project) -> None:
             surfaces.mkdir(parents=True, exist_ok=True)
             options = stl_resolution(project, solid) if project.mesh.method == "snappy" else {}
             write_stl(surfaces / f"solid_{index}.stl", solid, project.geometry, **options)
+    if slab:
+        for index,region in enumerate(project.refinement_regions,1):
+            if region.enabled and region.shape.kind!='circle':
+                surfaces=case/'constant/triSurface';surfaces.mkdir(parents=True,exist_ok=True)
+                write_stl(surfaces/f"refine_region_{index}.stl",region.shape,
+                          replace(project.geometry,depth=slab_depth(project)),samples=96,padding=1.0)
     for name, content in dictionaries.items():
         (system / name).write_text(content, encoding="ascii", newline="\n")
 
@@ -284,14 +292,28 @@ def run_mesh(project_path: Path, project: Project, backend, emit, cancel, *, gms
         raise RuntimeError(f"blockMesh falhou. Consulte {case / 'blockMesh.log'}.")
     if any(not (poly_mesh / name).is_file() for name in POLYMESH_FILES):
         raise RuntimeError(f"O gerador terminou com arquivos polyMesh ausentes em {case}.")
-    if project.mesh.method == "local":
+    if project.mesh.method == "local" or (project.geometry.planar and project.mesh.method in ('uniform','graded') and
+                                          (project.refinement_regions or project.mesh.refine_outer_walls)):
         topology = PlanarMesh.load(poly_mesh)
-        for level in range(1, project.mesh.refinement + 1):
-            selected = cells_near_walls(project, topology.rectangles, cancel)
+        targets=[r.cell_size for r in project.refinement_regions if r.enabled]
+        if project.mesh.refine_outer_walls and project.mesh.outer_wall_size:
+            targets.append(project.mesh.outer_wall_size)
+        base=max((max(box[2]-box[0],box[3]-box[1]) for box in topology.rectangles),
+                 default=max(project.geometry.length/project.mesh.nx,project.geometry.height/project.mesh.ny))
+        passes=max(project.mesh.refinement,math.ceil(math.log2(base/min(targets)))+1 if targets else 0)
+        if passes>10:
+            raise ValueError("O tamanho solicitado exigiria mais de dez níveis de refino. Aumente a resolução de base ou o tamanho local.")
+        for level in range(1, passes + 1):
+            selected=set(cells_near_walls(project,topology.rectangles,cancel)) if (
+                project.mesh.method=='local' and project.mesh.refine_obstacles and level<=project.mesh.refinement) else set()
+            selected.update(additional_cells(project,topology.rectangles,level=level-1))
+            selected=sorted(selected)
             if cancel.is_set():
                 raise Cancelled("Execução cancelada.")
             if not selected:
-                raise RuntimeError("Nenhuma célula selecionada para refino. Verifique a faixa e os obstáculos.")
+                if level==1 and project.mesh.method=='local' and not project.refinement_regions and not project.mesh.refine_outer_walls:
+                    raise RuntimeError("Nenhuma célula selecionada para refino. Verifique a faixa e os obstáculos.")
+                break
             if topology.count + 3 * len(selected) > 2_147_483_647:
                 raise RuntimeError("O refino local excederia o limite de células.")
             prepare_xy_refinement(case, selected)
@@ -303,6 +325,21 @@ def run_mesh(project_path: Path, project: Project, backend, emit, cancel, *, gms
                 raise RuntimeError(f"refineMesh não aumentou o número de células. Consulte {case / 'refineMesh.log'}.")
             topology = refined
             (case / "0/polyMesh/cellMap").unlink(missing_ok=True)
+        if project.refinement_regions or project.mesh.refine_outer_walls:
+            # refineMesh can leave collinear side faces at size transitions.
+            # Re-extrude convex footprints to satisfy checkMesh face-plane tests.
+            from .adaptive_planar import PlanarLevel
+            from .section_mesh import split_cell,write_planar
+            planar=PlanarLevel.load(poly_mesh)
+            cells=[part for cell in planar.cells for part in split_cell(cell,planar.points)]
+            if len(cells)!=len(planar.cells):
+                types={name:role for name,role,_ in project.boundary_specs()}
+                with tempfile.TemporaryDirectory(prefix='planar-repair-',dir=case) as temporary:
+                    repaired=Path(temporary)/'polyMesh'
+                    write_planar(project,repaired,dictionary_header,planar.points,cells,planar.boundary,types)
+                    for name in POLYMESH_FILES:
+                        shutil.copy2(repaired/name,poly_mesh/name)
+                emit(f"Transições de refino reconstruídas: {len(planar.cells)} → {len(cells)} células convexas.\n")
     if project.mesh.method in ("snappy", "snappy2d"):
         if not slab and run_case_command(case, backend, ["snappyHexMesh", "-overwrite"], emit, cancel):
             raise RuntimeError(f"snappyHexMesh falhou. Consulte {case / 'snappyHexMesh.log'}.")

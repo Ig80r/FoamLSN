@@ -235,11 +235,14 @@ def verify_transient_end(case, end_time, output_interval):
         raise RuntimeError(f"Último tempo gravado: {actual} s. Esperado: {end_time:g} s. Consulte pimpleFoam.log.")
 
 
-def field_data(case, time, grid, quantity):
+def field_data(case, time, grid, quantity,*,reader=None):
+    if reader is None:
+        from .case_fields import CaseFields
+        reader=CaseFields(case)
     count = grid.count
-    if quantity in ("p", "k", "epsilon", "omega", "nut", "voidfraction"):
-        return internal_values(case / time / quantity, "scalar", count)
-    vectors = internal_values(case / time / "U", "vector", count, vectors=True)
+    if quantity not in ('|U|','Ux','Uy','Uz'):
+        return reader.read(time,quantity,'scalar',count)
+    vectors = reader.read(time,'U','vector',count,vectors=True)
     if quantity == "|U|":
         return [math.hypot(*value) for value in vectors]
     axis = {"Ux": 0, "Uy": 1, "Uz": 2}[quantity]

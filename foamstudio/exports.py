@@ -14,6 +14,7 @@ from .field_data import field_times, processor_results, read_items
 from .mesh import run_case_command
 from .project import Project
 from .solution_results import internal_values
+from .case_fields import CaseFields
 
 
 PROJECT_FILE = "project.foamstudio.json"
@@ -130,15 +131,20 @@ def _copy_solution(case, destination, cancel, *, include_processors=False):
 
 def _convert(stage, backend, command, emit, cancel):
     _check_cancel(cancel)
+    data=CaseFields(stage)
+    if data.decomposed:
+        command=('mpirun','-np',str(len(data.ranks)),*command,'-parallel','-fileHandler','uncollated')
     if run_case_command(stage, backend, list(command), emit, cancel):
         raise RuntimeError(f"{command[0]} falhou. Consulte o console.")
 
 
 def _write_csv(stage, destination, backend, emit, cancel):
-    _convert(stage, backend, ("postProcess", "-func", "writeCellCentres", "-time", ":"), emit, cancel)
-    times = field_times(stage)
+    # A standalone ':' is an application separator to mpirun.
+    _convert(stage, backend, ("postProcess", "-func", "writeCellCentres", "-time", "0:"), emit, cancel)
+    data=CaseFields(stage)
+    times = data.times
     scalars = ("k", "epsilon", "omega", "nut")
-    fields = [name for name in scalars if any((stage / time / name).is_file() for time in times)]
+    fields = [name for name in scalars if any(data.has_field(time,name) for time in times)]
     if not times:
         raise ValueError("Nenhum campo U e p disponível para exportação.")
     mesh = stage / "constant/polyMesh"
@@ -157,10 +163,10 @@ def _write_csv(stage, destination, backend, emit, cancel):
                 labels = (max(read_items(mesh / name, lambda body: list(map(int, body.split()))), default=-1)
                           for name in ("owner", "neighbour"))
                 count = max(labels) + 1
-            centres = internal_values(folder / "C", "vector", count, vectors=True)
-            velocity = internal_values(folder / "U", "vector", count, vectors=True)
-            pressure = internal_values(folder / "p", "scalar", count)
-            turbulence = [internal_values(folder / name, "scalar", count) if (folder / name).is_file() else [""] * count
+            centres = data.read(time,'C','vector',count,vectors=True)
+            velocity = data.read(time,'U','vector',count,vectors=True)
+            pressure = data.read(time,'p','scalar',count)
+            turbulence = [data.read(time,name,'scalar',count) if data.has_field(time,name) else [""] * count
                           for name in fields]
             for index, (centre, speed, p, *values) in enumerate(zip(centres, velocity, pressure, *turbulence)):
                 if index % 4096 == 0:
@@ -182,7 +188,7 @@ def export_result(case, destination, format_key, backend, emit, cancel):
         result.mkdir()
         stage = scratch / "case"
         if any(key in (*CONVERTERS, "csv") for key in formats):
-            _copy_solution(case, stage, cancel)
+            _copy_solution(case, stage, cancel,include_processors=CaseFields(case).decomposed)
         for key in formats:
             _check_cancel(cancel)
             emit(f"Exportando {EXPORT_FORMATS[key]}\n")

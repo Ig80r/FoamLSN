@@ -50,14 +50,14 @@ class DemSizing:
 
 
 def dem_sizing(dem, *, cfd_dt, inlet_speed, kinematic_viscosity, fluid_density, min_cell_volume=None,
-               cylinder_thickness=None):
+               cylinder_thickness=None, gravity_m_s2=9.81):
     diameter = dem.diameter_um * 1e-6
     radius = diameter / 2
     volume = math.pi * radius ** 2 * cylinder_thickness if cylinder_thickness else math.pi * diameter ** 3 / 6
     mu = kinematic_viscosity * fluid_density
     stokes_time = dem.density * diameter ** 2 / (18 * mu)
     # Include gravity in the speed scale even when the inlet is at rest.
-    speed = max(abs(inlet_speed), math.sqrt(9.81 * diameter))
+    speed = max(abs(inlet_speed), math.sqrt(gravity_m_s2 * diameter), 1e-12)
     reynolds = speed * diameter / kinematic_viscosity
     relaxation = stokes_time / (1 + 0.15 * reynolds ** 0.687) if reynolds <= 1000 else (
         4 * dem.density * diameter / (3 * fluid_density * 0.44 * speed)

@@ -1,6 +1,7 @@
 """Prepare and run incompressible flow on a checked OpenFOAM mesh."""
 
 import json
+import math
 import os
 import shutil
 from pathlib import Path
@@ -12,8 +13,12 @@ from .geometry import FACE_NAMES, foam_vector
 from .mesh import POLYMESH_FILES, dictionary_header, fv_schemes, latest_report, new_run, run_case_command
 from .project import Project, write_json
 from .solution_results import solver_failure_hint, summarize
+from .run_control import solver_stop, stopping
 from .snappy import snappy_case_project
-from .turbulence import ras_fields
+from .turbulence import ras_fields, turbulence_properties
+from .flow_models import availability
+from .case_fields import CaseFields
+from .gravity import gravity_field, gravity_source
 
 
 def boundary_monitors(specs, transient):
@@ -54,8 +59,9 @@ def prepare_simulation(case: Path, mesh_case: Path, project: Project, *, coupled
     if not {"inlet", "outlet"} <= roles:
         raise ValueError("A simulação precisa de pelo menos uma entrada e uma saída. Confira a aba Física.")
     transient = flow.transient
-    turbulent = flow.ras_model is not None
-    dissipation = flow.turbulence_dissipation
+    turbulent = flow.turbulent
+    turbulence_fields=flow.model.fields
+    field_pattern='|'.join(turbulence_fields)
     normals = {name: normal for name, role, normal in specs if role == "inlet"}
     initial = next(iter(normals.values())) if len(normals) == 1 else None
     velocity = foam_vector(v * flow.inlet_speed for v in (initial or (0, 0, 0)))
@@ -79,6 +85,8 @@ def prepare_simulation(case: Path, mesh_case: Path, project: Project, *, coupled
         "inlet": "zeroGradient", "outlet": f"fixedValue; value uniform {pressure}",
         "wall": "zeroGradient", "slip": "zeroGradient", "cyclic": "cyclic", "empty": "empty",
     }
+    if not coupled and project.gravity_settings.enabled:
+        pressure_types.update(inlet="fixedFluxPressure", wall="fixedFluxPressure", slip="fixedFluxPressure")
     for name, normal in normals.items():
         velocity_types[name] = (f"fixedValue; value uniform {foam_vector(v * flow.inlet_speed for v in normal)}"
                                 if normal else f"surfaceNormalFixedValue; refValue uniform {-flow.inlet_speed:.15g}")
@@ -121,10 +129,12 @@ writeCompression off;
 runTimeModifiable false;
 """ + ("" if coupled else time_control + boundary_monitors(specs, transient))
     convective = "Gauss upwind" if transient else "bounded Gauss upwind"
+    if flow.model.three_dimensional:
+        convective='Gauss linear'
     divergence = f"default Gauss linear;\n    div(phi,U) {convective};"
     if turbulent:
-        divergence += f"\n    div(phi,k) {convective};\n    div(phi,{dissipation}) {convective};"
-    schemes = fv_schemes(divergence, "Euler" if transient else "steadyState")
+        divergence += ''.join(f'\n    div(phi,{name}) {"Gauss upwind" if transient else "bounded Gauss upwind"};' for name in turbulence_fields)
+    schemes = fv_schemes(divergence, "backward" if flow.model.three_dimensional else "Euler" if transient else "steadyState")
     if coupled:
         schemes += "\nfluxRequired\n{\n    default no;\n    p;\n}\n"
     if turbulent:
@@ -132,8 +142,8 @@ runTimeModifiable false;
     linear_tolerance = flow.tolerance if transient else min(1e-8, flow.tolerance / 10)
     pressure_solver = "solver GAMG; smoother twoStageGaussSeidel;" if flow.use_gpu else "solver PCG; preconditioner DIC;"
     smoother = "twoStageGaussSeidel" if flow.use_gpu else "symGaussSeidel"
-    turbulent_solvers = (f'    "(k|{dissipation})" {{ $U; }}\n'
-                         f'    "(k|{dissipation})Final" {{ $UFinal; }}' if turbulent else "")
+    turbulent_solvers = (f'    "({field_pattern})" {{ $U; }}\n'
+                         f'    "({field_pattern})Final" {{ $UFinal; }}' if turbulence_fields else "")
     correctors = flow.non_orthogonal
     coupling = f"""PISO
 {{
@@ -155,13 +165,13 @@ runTimeModifiable false;
     {{
         p   {flow.tolerance:.15g};
         U   {flow.tolerance:.15g};
-        {f'"(k|{dissipation})" {flow.tolerance:.15g};' if turbulent else ''}
+        {f'"({field_pattern})" {flow.tolerance:.15g};' if turbulence_fields else ''}
     }}
 }}
 relaxationFactors
 {{
     fields {{ p 0.3; }}
-    equations {{ U 0.7; {f"k 0.7; {dissipation} 0.7;" if turbulent else ""} }}
+    equations {{ U 0.7; {' '.join(name+' 0.7;' for name in turbulence_fields)} }}
 }}
 """
     solution = dictionary_header("fvSolution") + f"""solvers
@@ -190,11 +200,13 @@ relaxationFactors
         "system/fvSchemes": schemes, "system/fvSolution": solution,
         "constant/transportProperties": dictionary_header("transportProperties")
         + transport_settings(flow),
-        "constant/turbulenceProperties": dictionary_header("turbulenceProperties") + (
-            f"simulationType RAS;\nRAS {{ RASModel {flow.ras_model}; turbulence on; printCoeffs on; }}\n"
-            if turbulent else "simulationType laminar;\n"
-        ),
+        "constant/turbulenceProperties": dictionary_header("turbulenceProperties") + turbulence_properties(flow),
     }
+    if not coupled:
+        gravity = project.gravity_settings
+        files["constant/g"] = gravity_field(gravity)
+        if gravity.enabled:
+            files["constant/fvOptions"] = gravity_source(gravity)
     if turbulent:
         files.update(ras_fields(flow, patches))
     if flow.cores > 1:
@@ -209,12 +221,14 @@ relaxationFactors
     return tuple(patches)
 
 
-def run_simulation(project_path: Path, project: Project, backend, emit, cancel) -> tuple[Path, dict]:
+def run_simulation(project_path: Path, project: Project, backend, emit, cancel, *, stop=None) -> tuple[Path, dict]:
     mesh = latest_report(project_path, project, backend.version)
     if not mesh or not mesh[1]["status"].startswith("Aprovada"):
         raise RuntimeError("Gere e verifique uma malha aprovada para a geometria atual antes de simular.")
     mesh_case = mesh[0]
     flow = project.flow
+    unavailable=availability(flow.model,planar=project.geometry.planar,version=backend.version)
+    if unavailable:raise ValueError(unavailable)
     cells = mesh[1]["metrics"].get("Células")
     if flow.cores > (os.cpu_count() or 1) or (cells and flow.cores > cells):
         raise ValueError("O número de processos excede a capacidade de CPU ou o número de células.")
@@ -231,29 +245,36 @@ def run_simulation(project_path: Path, project: Project, backend, emit, cancel) 
     if flow.courant_controlled:
         emit(f"PIMPLE: Courant alvo ≤ {flow.max_courant:g}; Δt máximo e intervalo de saída = {flow.delta_t:g} s.\n")
     count = (2 * (project.mesh.nx + project.mesh.ny) * project.mesh.radial_cells if project.mesh.method == "ogrid"
-             else cells if project.solids or project.mesh.method in ("snappy", "gmsh", "gmsh3d", "external") else None)
+             else cells if flow.decomposed_results or project.refinement_regions or project.mesh.refine_outer_walls or project.solids or project.mesh.method in ("snappy", "gmsh", "gmsh3d", "external") else None)
     if flow.adaptive:
         count, final_mesh = run_adaptive(
             case, project, backend, emit, cancel,
             lambda stage, checkpoint, frame_indices=None: solve_case(
-                stage, flow, backend, emit, cancel, case, checkpoint, frame_indices=frame_indices),
+                stage, flow, backend, emit, cancel, case, checkpoint, frame_indices=frame_indices, stop=stop),
+            stop=stop,
         )
     else:
-        solve_case(case, flow, backend, emit, cancel)
-        if flow.courant_controlled:
-            verify_transient_end(case, flow.iterations * flow.delta_t, flow.delta_t)
+        solve_case(case, flow, backend, emit, cancel, stop=stop)
+        if stopping(stop):
+            pass
+        elif flow.courant_controlled:
+            verify_transient_end(processor_results(case)[0] if flow.decomposed_results else case, flow.iterations * flow.delta_t, flow.delta_t)
         elif flow.transient and not flow.selected_reconstruction:
-            transient_frames(case, flow.delta_t, 0, flow.iterations)
+            transient_frames(processor_results(case)[0] if flow.decomposed_results else case, flow.delta_t, 0, flow.iterations)
         final_mesh = case / "constant/polyMesh"
     result = summarize(case, project, n_cells=count, boundary=final_mesh / "boundary")
+    if stopping(stop):
+        result.update(stopped=True, requested_end_time=flow.iterations * (flow.delta_t if flow.transient else 1))
     if flow.selected_reconstruction:
         result["reconstruction"] = {"mode": flow.reconstruction,
                                     "frames": sum(float(time) > 0 for time in field_times(case))}
+    if flow.decomposed_results:
+        result['reconstruction']={'mode':'decomposed','frames':sum(float(t)>0 for t in CaseFields(case,decomposed=True).times)}
     write_json(case / "result.json", result)
     return case, result
 
 
-def solve_case(case, flow, backend, emit, cancel, log_dir=None, checkpoint=None, *, frame_indices=None):
+def solve_case(case, flow, backend, emit, cancel, log_dir=None, checkpoint=None, *, frame_indices=None, stop=None):
     commands = [([flow.solver], flow.solver)]
     if flow.use_gpu:
         commands = [(["gpu", flow.solver], flow.solver)]
@@ -262,11 +283,12 @@ def solve_case(case, flow, backend, emit, cancel, log_dir=None, checkpoint=None,
         reconstruction = ["-noZero"] if flow.transient else ["-latestTime"]
         if checkpoint is not None:
             reconstruction.append("-newTimes")
+        handler=['-fileHandler','uncollated'] if flow.decomposed_results else []
         commands = [
-            (["decomposePar", *start], "decomposePar"),
-            (["mpirun", "-np", str(flow.cores), flow.solver, "-parallel"], flow.solver),
+            (["decomposePar", *start, *handler], "decomposePar"),
+            (["mpirun", "-np", str(flow.cores), flow.solver, "-parallel", *handler], flow.solver),
         ]
-        if not flow.selected_reconstruction:
+        if not flow.selected_reconstruction and not flow.decomposed_results:
             commands.append((["reconstructPar", *reconstruction], "reconstructPar"))
 
     def execute(args, command, *, append=False):
@@ -277,7 +299,19 @@ def solve_case(case, flow, backend, emit, cancel, log_dir=None, checkpoint=None,
             raise RuntimeError(f"{command} falhou.{message} Consulte {logfile}.")
 
     for args, command in commands:
-        execute(args, command)
+        if command == flow.solver:
+            with solver_stop(case, stop, emit):
+                execute(args, command)
+        else:
+            execute(args, command)
+    if flow.decomposed_results:
+        data=CaseFields(case,decomposed=True)
+        times=[t for t in data.times if float(t)>0]
+        if not times:raise RuntimeError('O solver não gravou um instante completo em todos os processos MPI.')
+        if flow.transient and not stopping(stop) and not math.isclose(float(times[-1]),flow.iterations*flow.delta_t,rel_tol=0,abs_tol=flow.delta_t*1e-4):
+            raise RuntimeError('Os processos MPI não gravaram o tempo final esperado.')
+        emit(f'{len(times)} instantes disponíveis para leitura direta MPI; sem reconstructPar.\n')
+        return times
     if not flow.selected_reconstruction:
         return None
 
@@ -285,7 +319,13 @@ def solve_case(case, flow, backend, emit, cancel, log_dir=None, checkpoint=None,
     if not processors:
         raise RuntimeError("O solver não gerou resultados MPI para reconstruir.")
     rank = processors[0]
-    if checkpoint is None:
+    if stopping(stop):
+        times = [time for time in field_times(rank) if float(time) > float(checkpoint or 0)]
+        if not times:
+            raise RuntimeError("A simulação parou sem gravar um novo passo completo.")
+        count = 1 if flow.reconstruction == "latest" else flow.reconstruction_frames
+        indices = sample_frame_indices(len(times), count)
+    elif checkpoint is None:
         if flow.courant_controlled:
             verify_transient_end(rank, flow.iterations * flow.delta_t, flow.delta_t)
             times = [time for time in field_times(rank) if float(time) > 0]

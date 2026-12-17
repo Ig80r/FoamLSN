@@ -25,7 +25,7 @@ class CfdemSmokeTests(unittest.TestCase):
         self.root = Path(temporary.name)
         self.tutorial = self.root / "tutorial"
         for path, text in {
-            "DEM/in.liggghts_run": "boundary f f f\ntimestep 0.00001\ncreate_atoms 1 single 0.05 0.025 0.05 units box\n"
+            "DEM/in.liggghts_run": "boundary f f f\nfix gravi all gravity 9.81 vector 0 -1 0\ntimestep 0.00001\ncreate_atoms 1 single 0.05 0.025 0.05 units box\n"
                                    "set group all diameter 0.0001 density 3000\n"
                                    "region reg block 0 0.1 0 0.1 0 0.1 units box\n"
                                    "fix xwalls1 all wall/gran model hertz tangential history primitive type 1 xplane 0\n"

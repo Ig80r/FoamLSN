@@ -10,7 +10,9 @@ from .analysis_views import FieldViewer
 from .cfdem import dem_samples, paraview_case, particle_positions, run_profile, run_settling
 from .cfdem_case import CoupledBox
 from .field_data import field_times
-from .project import Box, Project, Resolution
+from .case_fields import CaseFields
+from .project import Box, Project, Resolution, Gravity
+from .ui_sections import SectionTabs
 
 
 GEOMETRIES = ("Tutorial de sedimentação", "Coluna retangular (fluxo Y)", "Canal retangular (fluxo X)")
@@ -32,7 +34,7 @@ class CfdemPanel(ttk.Frame):
         self.inputs = {}
         self.entries = {}
         self.busy = False
-        setup_tabs = ttk.Notebook(form)
+        setup_tabs = SectionTabs(form)
         setup_tabs.pack(fill="x")
         geometry, physics, execution = [ttk.Frame(setup_tabs, padding=8) for _ in range(3)]
         for pane, title in zip((geometry, physics, execution), ("Geometria", "Física", "Execução")):
@@ -51,11 +53,14 @@ class CfdemPanel(ttk.Frame):
         self._entry(physics, "speed", "Velocidade de entrada (m/s)", "0,05")
         self._entry(physics, "diameter", "Diâmetro da partícula (µm)", "100")
         self._entry(physics, "density", "Densidade da partícula (kg/m³)", "3000")
+        self._entry(physics, "gravity", "Gravidade", "Ativada", ("Ativada", "Desativada"))
+        self._entry(physics, "gravity_axis", "Eixo e sentido", "-Y", ("-X", "+X", "-Y", "+Y", "-Z", "+Z"))
+        self._entry(physics, "gravity_acceleration", "Intensidade g (m/s²)", "9,81")
 
         self._entry(execution, "exchanges", "Trocas CFD-DEM", "5")
         self._entry(execution, "timeout", "Limite de execução (s)", "60")
         self._entry(execution, "profile", "Perfil CFDEM no Ubuntu", studio.settings.get("cfdem_profile", ""))
-        ttk.Label(execution, text="Em branco, usa o perfil padrão no diretório pessoal.",
+        ttk.Label(execution, text="Em branco, detecta o perfil instalado no Ubuntu.",
                   wraplength=260).pack(anchor="w", pady=(4, 0))
         for key in ("geometry", "dimension"):
             self.entries[key].bind("<<ComboboxSelected>>", self._configuration_changed)
@@ -65,10 +70,12 @@ class CfdemPanel(ttk.Frame):
         self.run.pack(fill="x", pady=(13, 5))
         self.probe = ttk.Button(form, text="Verificar ambiente", command=self._probe)
         self.probe.pack(fill="x", pady=3)
+        self.stop = ttk.Button(form, text="Parar e salvar resultado", command=studio.stop_simulation, state="disabled")
+        self.stop.pack(fill="x", pady=3)
         self.cancel = ttk.Button(form, text="Cancelar execução", command=studio.cancel.set, state="disabled")
         self.cancel.pack(fill="x", pady=3)
 
-        self.tabs = ttk.Notebook(body)
+        self.tabs = SectionTabs(body)
         self.tabs.pack(side="left", fill="both", expand=True)
         results = ttk.Frame(self.tabs, padding=12)
         self.log_page = ttk.Frame(self.tabs)
@@ -85,7 +92,7 @@ class CfdemPanel(ttk.Frame):
         self.paraview.pack(side="left")
         self.summary = tk.StringVar(master=self, value="Nenhum resultado aberto.")
         ttk.Label(results, textvariable=self.summary, justify="left", wraplength=520).pack(anchor="w", pady=10)
-        self.result_tabs = ttk.Notebook(results)
+        self.result_tabs = SectionTabs(results)
         self.result_tabs.pack(fill="both", expand=True)
         self.field_viewer = FieldViewer(self.result_tabs)
         table = ttk.Frame(self.result_tabs)
@@ -197,6 +204,9 @@ class CfdemPanel(ttk.Frame):
             if min(exchanges, timeout) < 1:
                 raise ValueError("Informe pelo menos uma troca e um segundo de limite.")
             setup = self._case_setup(diameter)
+            gravity = Gravity(self.inputs["gravity"].get()=="Ativada",self.inputs["gravity_axis"].get(),
+                              float(self.inputs["gravity_acceleration"].get().replace(",",".")))
+            gravity.validate_dimension(bool(setup and setup.box.planar))
             profile = self._profile()
         except ValueError as error:
             messagebox.showerror("Configuração CFD–DEM", str(error), parent=self)
@@ -213,7 +223,7 @@ class CfdemPanel(ttk.Frame):
         def solve():
             studio = self.studio
             run_settling(studio.backend, profile, case, exchanges, timeout, self._emit, studio.cancel,
-                         diameter=diameter, density=density, setup=setup)
+                         diameter=diameter, density=density, setup=setup, stop=studio.stop, gravity=gravity)
             return case
 
         self.studio._start("cfdem", solve)
@@ -227,6 +237,7 @@ class CfdemPanel(ttk.Frame):
         for control in (self.run, self.probe, self.load):
             control.configure(state="disabled" if busy else "normal")
         self.cancel.configure(state="normal" if cancelable else "disabled")
+        self.stop.configure(state="normal" if cancelable and not self.studio.stop.is_set() else "disabled")
 
     def _open_result(self):
         filename = filedialog.askopenfilename(parent=self, initialdir=self.studio.workspace,
@@ -255,10 +266,12 @@ class CfdemPanel(ttk.Frame):
         info = json.loads((case / "cfdem-result.json").read_text(encoding="utf-8"))
         rows = dem_samples(case / "DEM/post/velocity.txt")
         end = float(info["end_time_s"])
+        if info.get("stopped"):
+            rows = [row for row in rows if row[0] <= end + 1e-8]
         if len(rows) != info["dem_samples"] or not rows or not math.isclose(rows[-1][0], end, abs_tol=1e-8):
             raise ValueError("As amostras DEM não correspondem ao instante final do resultado.")
         cfd = case / "CFD"
-        positions = particle_positions(cfd, field_times(cfd))
+        positions = particle_positions(cfd, CaseFields(cfd).times)
         self.case = case
         self.folder.configure(state="normal")
         self.paraview.configure(state="normal")

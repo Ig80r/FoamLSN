@@ -1,6 +1,7 @@
 """Desktop shell for creating, meshing, and simulating projects."""
 
 import json
+import base64
 import math
 import os
 import queue
@@ -9,6 +10,9 @@ import subprocess
 import sys
 import threading
 import tkinter as tk
+from .flow_models import FLOW_CATALOG, availability
+from .flow_model_ui import FlowModelPicker,show_model_help
+from .case_fields import CaseFields
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -24,6 +28,9 @@ from .cfdem import dem_samples, paraview_case, particle_positions, particle_traj
 from .cfdem_project import latest_coupled_result, run_coupled_project, validate_coupled_project
 from .cfdem_sizing import COUPLING_LABELS, coupling_regime, dem_sizing
 from .cfdem_ui import CfdemPanel
+from .particle_editor import ParticleEditor
+from .ui_sections import ScrollForm, SectionTabs
+from .gravity_ui import GravityPanel
 from .domain_edit import apply_profile, combine_domain, domain_profile, with_boundaries
 from .exchange import export_geometry, export_mesh_stl
 from .exports import EXPORT_FORMATS, export_coupled_result, export_result, restore_bundle, save_bundle
@@ -35,13 +42,14 @@ from .geometry import (
     LINEAR_KINDS, PLANAR_KINDS, PRIMITIVES, ROLE_LABELS, VOLUME_KINDS, BoundaryRoles, Profile, Solid,
 )
 from .history import GEOMETRY_FIELDS, GeometryUndo, undoable
-from .geometry_script import PARTICLE_TEMPLATE, TEMPLATE, run_geometry_script, run_particle_script
+from .geometry_script import INSERTION_TEMPLATE, PARTICLE_TEMPLATE, TEMPLATE, run_geometry_script, run_particle_script
 from .mesh import latest_report, run_mesh
 from .mesh_inspection import obstacle_boundaries, outer_patches
 from .periodic import translated_pair
 from .paths import PathDraft, flatten
 from .project import (ADAPTIVE_METHODS, BODY_FITTED_ADAPTIVE_METHODS, FLOW_MODELS, GMSH_ALGORITHMS, MESH_METHODS,
-                      RECONSTRUCTION_MODES, Box, DemSettings, Flow, Project, Resolution, mesh_methods, write_json)
+                      RECONSTRUCTION_MODES, Box, DemSettings, Flow, Project, Resolution, RefinementRegion,
+                      MESH_PRESETS, mesh_backend, mesh_choice, mesh_methods, write_json)
 from .simulation import latest_simulation, run_simulation, simulation_boundary_specs
 from .snappy import snappy_case_project
 from .solution_results import SolverHistory, load_solver_history
@@ -118,11 +126,13 @@ class Studio(GeometryUndo):
         self.case = None
         self.worker = None
         self.cancel = threading.Event()
+        self.stop = threading.Event()
         self.events = queue.Queue()
         self.status = tk.StringVar(value="Abra ou crie um projeto")
         self.form = {}
         self.field_rows = {}
         self.solids = ()
+        self.refinement_regions = ()
         self.parts = ()
         self.volume_roles = ()
         self.patch_pairs = ()
@@ -153,7 +163,7 @@ class Studio(GeometryUndo):
 
     def _capture_undo(self):
         attrs={key:deepcopy(getattr(self,key,None)) for key in
-               ("solids","parts","profile","volume_roles","patch_pairs","external","boundary_roles","_legacy_mesh_method")}
+               ("solids","refinement_regions","parts","profile","volume_roles","patch_pairs","external","boundary_roles","_legacy_mesh_method")}
         fields={key:var.get() for key,(var,_) in getattr(self,"form",{}).items() if key in GEOMETRY_FIELDS}
         quads=self.gmsh_quads.get() if hasattr(self,"gmsh_quads") else False
         return attrs,fields,quads
@@ -261,7 +271,7 @@ class Studio(GeometryUndo):
         self.mode = None
 
         footer = ttk.Frame(self.root, padding=(20, 6), style="Header.TFrame")
-        footer.pack(fill="x", side="bottom")
+        footer.pack(fill="x", side="bottom", before=self.mode_pages)
         ttk.Label(footer, textvariable=self.status, style="Status.TLabel").pack(side="left")
         self.progress = ttk.Progressbar(footer, mode="indeterminate", length=120)
         self.progress.pack(side="right")
@@ -302,6 +312,7 @@ class Studio(GeometryUndo):
             self.root.title(f"{self.project_title.get()} — FoamLSN {__version__}" if self.path else f"FoamLSN {__version__}")
             label = "CFD–DEM" if mode == "cfdem" else "CFD"
             self.status.set(f"{label} · {self.path.name}" if self.path else f"Abra ou crie um projeto {label}")
+            self._set_project_controls()
             self._schedule_preview()
         else:
             self.cfd_menu_bar.pack_forget()
@@ -400,7 +411,10 @@ class Studio(GeometryUndo):
             self.work_area.sashpos(0, max(190, min(height - 85, position)))
 
     def _build_geometry(self):
-        side = self._settings(self.geometry)
+        host=self._settings(self.geometry)
+        self.geometry_form=ScrollForm(host,width=300)
+        self.geometry_form.pack(fill='both',expand=True)
+        side=self.geometry_form.body
         ttk.Label(side, text="PROJETO", style="Section.TLabel").pack(anchor="w", pady=(0, 9))
         self.recent = ttk.Combobox(side, state="readonly", width=29)
         self.recent.pack(fill="x", pady=(0, 17))
@@ -429,6 +443,23 @@ class Studio(GeometryUndo):
         self.edit_solid_button.pack(side="left", fill="x", expand=True)
         self.remove_solid_button = ttk.Button(actions, text="Remover", command=self.remove_solid)
         self.remove_solid_button.pack(side="left", fill="x", expand=True, padx=(5, 0))
+        ttk.Label(side,text="REGIÕES DE REFINAMENTO",style="Section.TLabel").pack(anchor="w",pady=(14,5))
+        self.region_list=tk.Listbox(side,height=3,exportselection=False,borderwidth=0,highlightthickness=0)
+        self.region_list.pack(fill="x",pady=(0,5))
+        self.region_list.bind('<<ListboxSelect>>',self._select_region)
+        self.region_list.bind('<Double-Button-1>',lambda _:self.edit_region())
+        tools=ttk.Frame(side);tools.pack(fill="x")
+        self.region_kind=tk.StringVar(value='Retângulo')
+        self.region_picker=ttk.Combobox(tools,textvariable=self.region_kind,values=('Retângulo','Círculo','Elipse'),state='readonly',width=13)
+        self.region_picker.pack(side='left',fill='x',expand=True)
+        self.add_region_button=ttk.Button(tools,text='Adicionar refino',command=self.add_region)
+        self.add_region_button.pack(side='left',padx=(5,0))
+        region_actions=ttk.Frame(side);region_actions.pack(fill='x',pady=5)
+        self.edit_region_button=ttk.Button(region_actions,text='Editar região',command=self.edit_region)
+        self.edit_region_button.pack(side='left',fill='x',expand=True)
+        self.remove_region_button=ttk.Button(region_actions,text='Remover região',command=self.remove_region)
+        self.remove_region_button.pack(side='left',fill='x',expand=True,padx=(5,0))
+        ttk.Label(side,text='Vermelho: refina o fluido, sem criar um obstáculo.',wraplength=270,style='Muted.TLabel').pack(anchor='w')
         self.geometry_error = tk.StringVar()
         ttk.Label(side, textvariable=self.geometry_error, wraplength=230).pack(anchor="w", pady=(7, 0))
         graphics = ttk.Frame(self.geometry)
@@ -500,13 +531,27 @@ class Studio(GeometryUndo):
         self.solid_help.pack(anchor="w", pady=(6, 0))
 
     def _build_mesh(self):
-        side = self._settings(self.quality)
+        sidebar=self._settings(self.quality)
+        self.mesh_form=ScrollForm(sidebar,width=325)
+        self.mesh_form.pack(fill='both',expand=True)
+        side=self.mesh_form.body
+        side._stack_fields=True
         ttk.Label(side, text="Configuração", style="Section.TLabel").pack(anchor="w", pady=(0, 7))
         self._field(side, "method", "Método", tuple(mesh_methods(True).values()), choice_width=32)
+        self.form['method'][1].bind('<<ComboboxSelected>>',self._mesh_method_selected)
         self._field(side, "gmsh_algorithm", "Algoritmo", tuple(name for name, _ in GMSH_ALGORITHMS.values()),
                     choice_width=30)
+        self.form['gmsh_algorithm'][1].bind('<<ComboboxSelected>>',self._gmsh_options_changed)
         self._field(side, "gmsh_size", "Malha geral (m)")
         self._field(side, "gmsh_wall_size", "Junto ao sólido (m)")
+        self.refine_obstacles=tk.BooleanVar(value=True)
+        self.refine_outer_walls=tk.BooleanVar(value=False)
+        self.obstacle_refine_toggle=ttk.Checkbutton(side,text='Refinar junto aos obstáculos',variable=self.refine_obstacles,command=self._schedule_preview)
+        self.obstacle_refine_toggle.pack(anchor='w',pady=(8,3))
+        self.outer_refine_toggle=ttk.Checkbutton(side,text='Refinar paredes externas',variable=self.refine_outer_walls,command=self._outer_refinement_changed)
+        self.outer_refine_toggle.pack(anchor='w',pady=(0,6))
+        self._field(side,'outer_wall_size','Tamanho nas paredes externas (m; 0 = auto)')
+        self._field(side,'outer_wall_band','Faixa junto às paredes externas (m)')
         for key, label in (("nx", "Células X"), ("ny", "Células Y"), ("nz", "Células Z")):
             self._field(side, key, label)
         for key, label in (("gx", "Graduação X"), ("gy", "Graduação Y"), ("gz", "Graduação Z"),
@@ -519,7 +564,8 @@ class Studio(GeometryUndo):
         self.field_rows["gmsh_tools"] = gmsh_tools
         self.gmsh_quads = tk.BooleanVar()
         self.gmsh_quads.trace_add("write", self._schedule_preview)
-        self.gmsh_quad_check = ttk.Checkbutton(gmsh_tools, text="Recombinar em quadrângulos", variable=self.gmsh_quads)
+        self.gmsh_quad_check = ttk.Checkbutton(gmsh_tools, text="Recombinar em quadrângulos", variable=self.gmsh_quads,
+                                              command=self._gmsh_options_changed)
         self.gmsh_quad_check.pack(anchor="w", pady=(2, 5))
         self.gmsh_picker = ttk.Button(gmsh_tools, text="Selecionar Gmsh", command=self.choose_gmsh)
         self.gmsh_picker.pack(side="left")
@@ -636,7 +682,14 @@ class Studio(GeometryUndo):
         messagebox.showinfo("Obstáculos na malha", self.mesh_obstacle_summary.get(), parent=self.root)
 
     def _build_physics(self):
-        setup = self._settings(self.physics)
+        self.physics_tabs = SectionTabs(self.physics)
+        self.physics_tabs.pack(fill="both", expand=True)
+        self.fluid_page = ttk.Frame(self.physics_tabs)
+        self.physics_tabs.add(self.fluid_page, text="Fluido", description="Defina o fluido, suas propriedades e o acoplamento com as partículas.")
+        fluid_form = self.fluid_form = ScrollForm(self.fluid_page, width=360)
+        fluid_form.pack(side="left", fill="both", expand=True)
+        setup = fluid_form.body
+        setup._stack_fields = True
         ttk.Label(setup, text="ESCOAMENTO INCOMPRESSÍVEL", style="Section.TLabel").pack(anchor="w", pady=(1, 5))
         self.fluid_button = ttk.Button(setup, text="Biblioteca de fluidos…", command=lambda: select_fluid(self))
         self.fluid_button.pack(fill="x", pady=(1, 4))
@@ -659,8 +712,8 @@ class Studio(GeometryUndo):
         self.mu_button.pack(fill="x", pady=(0, 4))
         self.rheology_button = ttk.Button(setup, command=lambda: select_rheology(self))
         self.rheology_button.pack(fill="x", pady=(0, 4))
-        mapping = ttk.Frame(self.physics)
-        mapping.pack(fill="both", expand=True)
+        mapping = ttk.Frame(self.physics_tabs, padding=6)
+        self.physics_tabs.add(mapping, text="Fronteiras", description="Selecione uma face do domínio para definir entrada, saída, parede ou periodicidade.")
         ttk.Label(mapping, text="CONDIÇÕES NAS FRONTEIRAS", style="Section.TLabel").pack(anchor="w", pady=(0, 8))
         self.boundary_hint = tk.StringVar(value="Clique em uma linha ou face para atribuir a condição.")
         ttk.Label(mapping, textvariable=self.boundary_hint, wraplength=525, justify="left").pack(anchor="w")
@@ -669,6 +722,7 @@ class Studio(GeometryUndo):
         self.physics_view_mode = tk.StringVar(value="Raio X")
         modes = ttk.Combobox(tools, textvariable=self.physics_view_mode, state="readonly", width=17,
                             values=("Raio X", "Todos os contornos", "Só obstáculos", "Face selecionada"))
+        self.physics_display_modes=modes
         modes.pack(side="left", padx=(0, 5))
         modes.bind("<<ComboboxSelected>>", lambda _: self._update_boundary_surface())
         self.boundary_patch = tk.StringVar()
@@ -705,22 +759,31 @@ class Studio(GeometryUndo):
             button.pack(side="left", padx=(0, 6))
             self.periodic_buttons.append(button)
 
+        self.insertion_panel = ParticleEditor(self.physics_tabs, self)
+        self.gravity_panel = GravityPanel(self.physics_tabs, self._schedule_preview)
+        self.physics_tabs.add(self.gravity_panel, text="Gravidade",
+                              description="Ative ou desative a gravidade e escolha o eixo, o sentido e a intensidade.")
+
     def _build_solver(self):
         model_bar = ttk.Frame(self.simulation, padding=(0, 0, 0, 8))
         model_bar.pack(fill="x")
         choices = ttk.Frame(model_bar)
         choices.pack(fill="x")
         time = ttk.Frame(choices)
-        time.pack(side="left", padx=(0, 14))
+        time.pack(anchor='w',pady=(0,6))
         self._field(time, "time_mode", "Regime", ("Permanente", "Transiente"), label_width=8, choice_width=12)
         model = ttk.Frame(choices)
-        model.pack(side="left")
-        self._field(model, "flow_model", "Modelo", tuple(FLOW_MODELS.values()), label_width=8, choice_width=16)
-        ttk.Button(choices, text="Guia dos modelos", command=self._model_guide).pack(side="left", padx=12)
+        model.pack(side="left",fill='x',expand=True)
+        self._field(model, "flow_model", "Modelo", tuple(FLOW_MODELS.values()), label_width=8, choice_width=36)
+        self.form['flow_model'][1].configure(height=18)
+        self.form['flow_model'][1].bind('<<ComboboxSelected>>',self._flow_model_selected)
+        self.model_info_button=ttk.Button(choices,text='?',width=3,command=self._selected_model_help)
+        self.model_info_button.pack(side='left',padx=(6,0))
+        ttk.Button(choices, text="Todos os modelos / custo…", command=self._model_guide).pack(side="right", padx=(12,0))
         self.model_help = ttk.Label(model_bar, wraplength=670, justify="left")
         self.model_help.pack(anchor="w", pady=(2, 0))
         adaptation = ttk.Frame(model_bar)
-        adaptation.pack(fill="x", pady=(6, 0))
+        self.adaptation_controls=adaptation
         self.adaptive = tk.BooleanVar()
         self.adaptive.trace_add("write", self._schedule_preview)
         self.adaptive_toggle = ttk.Checkbutton(adaptation, text="Adaptar malha durante o transiente",
@@ -728,22 +791,17 @@ class Studio(GeometryUndo):
         self.adaptive_toggle.pack(side="left")
         self.adaptive_availability = ttk.Label(adaptation, wraplength=440, justify="left")
         self.adaptive_availability.pack(side="left", padx=(12, 0))
-        sidebar = self._settings(self.simulation)
+        self.solver_panes = ttk.Panedwindow(self.simulation, orient="horizontal")
+        self.solver_panes.pack(fill="both", expand=True)
+        sidebar = ttk.Frame(self.solver_panes, padding=(0, 0, 16, 0), width=330)
+        self.solver_panes.add(sidebar, weight=0)
         actions = ttk.Frame(sidebar)
         actions.pack(side="bottom", fill="x")
-        scroll = ttk.Frame(sidebar)
+        scroll = self.solver_form = ScrollForm(sidebar, width=315)
         scroll.pack(fill="both", expand=True)
-        self.solver_canvas = canvas = tk.Canvas(scroll, width=280, height=1, highlightthickness=0,
-                                                yscrollincrement=24)
-        scrollbar = ttk.Scrollbar(scroll, orient="vertical", command=canvas.yview)
-        scrollbar.pack(side="right", fill="y")
-        canvas.configure(yscrollcommand=scrollbar.set)
-        canvas.pack(side="left", fill="both", expand=True)
-        setup = ttk.Frame(canvas)
-        panel = canvas.create_window(0, 0, window=setup, anchor="nw")
-        setup.bind("<Configure>", lambda _: canvas.configure(scrollregion=canvas.bbox(panel),
-                                                              width=max(280, setup.winfo_reqwidth())))
-        canvas.bind("<Configure>", lambda event: canvas.itemconfigure(panel, width=event.width))
+        self.solver_canvas = canvas = scroll.canvas
+        setup = scroll.body
+        setup._stack_fields = True
         self.solver_name = tk.StringVar(value="simpleFoam")
         self.solver_title = ttk.Label(setup, textvariable=self.solver_name, style="Section.TLabel")
         self.solver_title.pack(anchor="w", pady=(1, 5))
@@ -755,7 +813,7 @@ class Studio(GeometryUndo):
         self._field(setup, "pressure_correctors", "Corretores de pressão", label_width=18)
         self._field(setup, "non_orthogonal", "Corr. não ortogonais", label_width=18)
         self._field(setup, "cores", "Núcleos da CPU", label_width=18)
-        self._field(setup, "reconstruction", "Reconstrução", tuple(RECONSTRUCTION_MODES.values()),
+        self._field(setup, "reconstruction", "Resultados MPI", tuple(RECONSTRUCTION_MODES.values()),
                     label_width=16, choice_width=21)
         self._field(setup, "reconstruction_frames", "Quadros no FoamStudio", label_width=21)
         self.reconstruction_help = ttk.Label(setup, wraplength=265, justify="left")
@@ -780,22 +838,15 @@ class Studio(GeometryUndo):
             self.field_rows[key].pack_forget()
         self.simulate_button = ttk.Button(actions, text="Executar simulação", style="Accent.TButton", command=self.simulate)
         self.simulate_button.pack(fill="x", pady=(12, 5))
+        self.stop_button = ttk.Button(actions, text="Parar simulação e salvar", command=self.stop_simulation)
+        self.stop_button.pack(fill="x", pady=(0, 5))
         self.cancel_button = ttk.Button(actions, text="Cancelar simulação", command=self.cancel.set)
         self.cancel_button.pack(fill="x")
         self.solver_state = tk.StringVar()
         ttk.Label(actions, textvariable=self.solver_state, wraplength=245).pack(anchor="w", pady=(6, 0))
 
-        def wheel(event):
-            canvas.yview_scroll(-int(event.delta / 120), "units")
-            return "break"
-
-        canvas.bind("<MouseWheel>", wheel)
-        for row in setup.winfo_children():
-            row.bind("<MouseWheel>", wheel, add="+")
-            for widget in row.winfo_children():
-                widget.bind("<MouseWheel>", wheel, add="+")
-        plots = ttk.Frame(self.simulation)
-        plots.pack(fill="both", expand=True)
+        plots = ttk.Frame(self.solver_panes)
+        self.solver_panes.add(plots, weight=1)
         self.solver_graph = tk.StringVar(value="Resíduos iniciais")
         graph = ttk.Combobox(plots, textvariable=self.solver_graph, values=tuple(SOLVER_GRAPHS),
                              state="readonly", width=27)
@@ -815,37 +866,23 @@ class Studio(GeometryUndo):
         self.residual_plot.graph = graph
         self.residual_plot.update_data(getattr(self.solver_history, attribute), reference)
 
-    _model_descriptions = {
-        "laminar": "Para escoamento em que o efeito da turbulência é desprezível.",
-        "sst": "Para camada limite, gradiente adverso de pressão e separação atrás de obstáculos.",
-        "ke": "Referência para escoamento turbulento desenvolvido e regiões de mistura longe da parede.",
-        "realizable": "Alternativa para jatos, recirculação e escoamentos com forte deformação.",
-        "rng": "Variante k-ε para comparar em regiões de deformação rápida e recirculação.",
-        "ko": "Para estudar camada limite com boa resolução junto à parede. Sensível a ω na entrada.",
-    }
+    _model_descriptions = {key:item.description for key,item in FLOW_CATALOG.items()}
 
     def _model_guide(self):
-        dialog = tk.Toplevel(self.root, background=self.root.cget("background"))
-        dialog.title("Guia dos modelos de escoamento")
-        dialog.transient(self.root)
-        panel = ttk.Frame(dialog, padding=20)
-        panel.pack(fill="both", expand=True)
-        blocks = [
-            ("Permanente · simpleFoam", "Calcule um campo estacionário. Defina o limite de iterações e a tolerância."),
-            ("Transiente · pimpleFoam", "Acompanhe a evolução no tempo, por exemplo, a esteira atrás do obstáculo. "
-             "Defina Δt e o número de intervalos. O tempo final é intervalos × Δt. No URANS, Δt limita o passo "
-             "interno e define o intervalo de gravação. O PIMPLE reduz o passo conforme o Courant alvo."),
-            *((label, self._model_descriptions[key]) for key, label in FLOW_MODELS.items()),
-            ("Entradas turbulentas", "Na aba Física, indique a intensidade como fração (0,05 para 5%) e a escala "
-             "de comprimento em metros. Use valores representativos do seu caso. "
-             "A resolução junto às paredes deve ser compatível com o tratamento de parede."),
-            ("RANS e URANS", "Os cinco modelos turbulentos estão disponíveis em permanente (RANS) e transiente (URANS). "
-             "URANS acompanha a evolução do campo médio ao longo do tempo."),
-        ]
-        for title, body in blocks:
-            ttk.Label(panel, text=title, style="Section.TLabel").pack(anchor="w")
-            ttk.Label(panel, text=body, wraplength=600, justify="left").pack(anchor="w", pady=(0, 6))
-        ttk.Button(panel, text="Fechar", command=dialog.destroy).pack(anchor="e")
+        current=self._option('flow_model',FLOW_MODELS,'laminar')
+        return FlowModelPicker(self.root,current,self._choose_flow_model,planar=self.form['mode'][0].get()=='2D',
+                               version=self.backend.version,coupled=self.mode=='cfdem')
+
+    def _choose_flow_model(self,key):
+        self.form['flow_model'][0].set(FLOW_MODELS[key]);self._flow_model_selected()
+
+    def _flow_model_selected(self,_event=None):
+        model=FLOW_CATALOG[self._option('flow_model',FLOW_MODELS,'laminar')]
+        if model.transient_only:self.form['time_mode'][0].set('Transiente')
+        self._schedule_preview()
+
+    def _selected_model_help(self):
+        return show_model_help(self.root,FLOW_CATALOG[self._option('flow_model',FLOW_MODELS,'laminar')])
 
     def _flow_regime(self):
         model = self._option("flow_model", FLOW_MODELS, "laminar")
@@ -896,11 +933,15 @@ class Studio(GeometryUndo):
     def _field(self, parent, key, label, choices=None, label_width=15, choice_width=14):
         row = ttk.Frame(parent)
         row.pack(fill="x", pady=3)
-        ttk.Label(row, text=label, width=label_width).pack(side="left")
+        stacked = getattr(parent, "_stack_fields", False)
+        caption = ttk.Label(row, text=label, width=0 if stacked else label_width)
+        caption.pack(anchor="w", pady=(0, 3)) if stacked else caption.pack(side="left")
+        if stacked:
+            row.bind("<Configure>", lambda event: caption.configure(wraplength=max(100, event.width-8)))
         var = tk.StringVar()
         widget = (ttk.Combobox(row, textvariable=var, values=choices, state="readonly", width=choice_width)
                   if choices else ttk.Entry(row, textvariable=var, width=17))
-        widget.pack(side="right", fill="x", expand=True)
+        widget.pack(fill="x", expand=True) if stacked else widget.pack(side="right", fill="x", expand=True)
         self.form[key] = var, widget
         self.field_rows[key] = row
         var.trace_add("write", self._schedule_preview)
@@ -927,6 +968,7 @@ class Studio(GeometryUndo):
         self.viewport.scene_shapes = None
         self.viewport.scene_bounds = None
         self.viewport.scene_wire = set()
+        self._imported_refinement_context(project)
         if project and project.mesh.method == "gmsh3d":
             parts = tuple(part for part in project.parts if part.shape.kind in VOLUME_KINDS)
             if parts:
@@ -940,12 +982,44 @@ class Studio(GeometryUndo):
         self.mesh_viewport.project = scene
         self.boundary_view.project = scene
         self.boundary_view.redraw()
-        self._show_report(self._load_report(project) if project else None)
+        report = self._load_report(project) if project else None
+        self._show_report(report)
+        self.insertion_panel.set_project(scene if self.mode == "cfdem" else None, report[0] if report else None)
         try:
             simulation_project = self._input() if project else None
         except ValueError:
             simulation_project = None
         self._show_solution(self._load_solution(simulation_project))
+
+    def _imported_refinement_context(self,project):
+        if not project or not project.external or not project.geometry.planar:
+            self.viewport.context_edges=()
+            return
+        asset=project.external
+        key=(asset['data'],asset['scale'])
+        if getattr(self,'_geometry_context_key',None)!=key:
+            data=base64.b64decode(asset['data'])
+            if is_msh22(data):
+                from collections import Counter
+                from .gmsh_import import read_msh,mesh_parts
+                with TemporaryDirectory(dir=self.workspace,prefix='.foamstudio-contour-') as folder:
+                    path=Path(folder)/'source.msh';path.write_bytes(data)
+                    points,cells,_=mesh_parts(read_msh(path,asset['scale']),2)
+                counts=Counter(tuple(sorted((a,b))) for _,vertices in cells for a,b in zip(vertices,vertices[1:]+vertices[:1]))
+                self._geometry_context_edges=tuple(((*points[a][:2],0),(*points[b][:2],0)) for (a,b),count in counts.items() if count==1)
+                self._geometry_context_bounds=(min(p[0] for p in points),min(p[1] for p in points),max(p[0] for p in points),max(p[1] for p in points))
+                self._geometry_context_key=key
+            elif self.cad_mesh:
+                mesh=self.cad_mesh;edges=set()
+                for span in mesh.patches.values():
+                    for face in (mesh.faces[i] for i in span):
+                        if max(mesh.points[i][2] for i in face)-min(mesh.points[i][2] for i in face)<1e-10:continue
+                        for a,b in zip(face,face[1:]+face[:1]):edges.add(tuple(sorted((mesh.points[a],mesh.points[b]))))
+                self._geometry_context_edges=tuple(edges)
+                self._geometry_context_bounds=(*mesh.low[:2],*mesh.high[:2]);self._geometry_context_key=key
+        if getattr(self,'_geometry_context_key',None)==key:
+            self.viewport.context_edges=self._geometry_context_edges
+            self.viewport.scene_bounds=self._geometry_context_bounds
 
     @undoable
     def toggle_periodic(self, index):
@@ -1262,11 +1336,20 @@ class Studio(GeometryUndo):
         return selection[0] if selection else None
 
     def _select_solid(self, _event=None):
+        if self.solid_list.curselection():
+            self.region_list.selection_clear(0,'end')
         self._set_project_controls()
-        self.viewport.selected_solid = self._selected_solid()
+        region=self._selected_region()
+        self.viewport.selected_solid = len(self.solids)+region if region is not None else self._selected_solid()
         self.viewport.redraw()
 
     def _pick_solid(self, index):
+        if index is not None and index>=len(self.solids):
+            self.region_list.selection_clear(0,'end')
+            self.region_list.selection_set(index-len(self.solids))
+            self._select_region()
+            return
+        self.region_list.selection_clear(0,'end')
         self.solid_list.selection_clear(0, "end")
         if index is not None:
             self.solid_list.selection_set(index)
@@ -1278,12 +1361,24 @@ class Studio(GeometryUndo):
             self.undo_history.record(self._drag_before,self._capture_undo())
             self._drag_before=None
             self._undo_changed()
-        self._show_solids(self.viewport.selected_solid)
+        selected=self.viewport.selected_solid
+        if selected is not None and selected>=len(self.solids):
+            self._show_regions(selected-len(self.solids))
+            self._schedule_preview()
+        else:
+            self._show_solids(selected)
 
     def _transform_solid(self, index, candidate):
         try:
-            solids = (*self.solids[:index], candidate, *self.solids[index + 1:])
-            updated = replace(self.viewport.project, solids=solids)
+            if index>=len(self.solids):
+                region=index-len(self.solids)
+                regions=tuple(replace(row,shape=candidate) if i==region else row for i,row in enumerate(self.refinement_regions))
+                updated=replace(self.viewport.project,refinement_regions=regions)
+                solids=self.solids
+            else:
+                solids = (*self.solids[:index], candidate, *self.solids[index + 1:])
+                regions=self.refinement_regions
+                updated = replace(self.viewport.project, solids=solids)
         except ValueError as error:
             self.geometry_error.set(str(error))
             return
@@ -1292,6 +1387,7 @@ class Studio(GeometryUndo):
             self._finish_geometry_field()
             self._drag_before=self._capture_undo()
         self.solids = solids
+        self.refinement_regions=regions
         self.viewport.project = updated
         self.viewport.schedule()
 
@@ -1303,6 +1399,92 @@ class Studio(GeometryUndo):
             self.solid_list.selection_set(selected)
         self._select_solid()
         self._schedule_preview()
+        self._show_regions()
+
+    def _selected_region(self):
+        selected=self.region_list.curselection()
+        return selected[0] if selected else None
+
+    def _select_region(self,_event=None):
+        selected=self._selected_region()
+        if selected is not None:
+            self.solid_list.selection_clear(0,'end')
+            self.viewport.selected_solid=len(self.solids)+selected
+        self._set_project_controls()
+        self.viewport.schedule()
+
+    def _show_regions(self,selected=None):
+        self.region_list.delete(0,'end')
+        for row in self.refinement_regions:
+            self.region_list.insert('end',f'{row.shape.name} · h = {row.cell_size:g} m')
+        if selected is not None and selected<len(self.refinement_regions):
+            self.region_list.selection_set(selected)
+            self._select_region()
+
+    def _mesh_method_selected(self,_event=None):
+        value=self.form['method'][0].get()
+        selected=next((key for key,label in MESH_METHODS.items() if label==value),'gmsh')
+        if selected in MESH_PRESETS:
+            _,algorithm,quads,_=MESH_PRESETS[selected]
+            self.form['gmsh_algorithm'][0].set(GMSH_ALGORITHMS[algorithm][0])
+            self.gmsh_quads.set(quads)
+        elif selected=='gmsh':
+            self.form['gmsh_algorithm'][0].set(GMSH_ALGORITHMS['delaunay'][0])
+            self.gmsh_quads.set(False)
+        if mesh_backend(selected)=='ogrid':
+            self.refine_outer_walls.set(False)
+        self._schedule_preview()
+
+    def _gmsh_options_changed(self,_event=None):
+        choice=self._option('method',MESH_METHODS,'gmsh')
+        if choice=='gmsh3d':
+            return
+        imported=choice.startswith('external_')
+        if mesh_backend(choice)=='gmsh' or imported:
+            algorithm=self._option('gmsh_algorithm',{key:value[0] for key,value in GMSH_ALGORITHMS.items()},'delaunay')
+            suffix='quad' if self.gmsh_quads.get() else 'bamg' if algorithm=='bamg' else 'tri'
+            key='external_'+suffix if imported else 'gmsh' if suffix=='tri' else 'gmsh_'+suffix
+            self.form['method'][0].set(MESH_METHODS[key])
+        self._schedule_preview()
+
+    def _outer_refinement_changed(self):
+        if self.external and self.refine_outer_walls.get() and self.form['method'][0].get()==MESH_METHODS['external']:
+            self.form['method'][0].set(MESH_METHODS['external_tri'])
+            self._mesh_method_selected()
+        self._schedule_preview()
+
+    def add_region(self):
+        if self.worker or not self.path or self.form['mode'][0].get()!='2D':
+            return
+        try:
+            box=self._box()
+            kind={'Retângulo':'rectangle','Círculo':'circle','Elipse':'ellipse'}[self.region_kind.get()]
+            x,y=box.length/2,box.height/2
+            if self.external and self.cad_mesh:
+                x,y=((a+b)/2 for a,b in zip(self.cad_mesh.low[:2],self.cad_mesh.high[:2]))
+            elif self.external and self.viewport.scene_bounds:
+                low_x,low_y,high_x,high_y=self.viewport.scene_bounds
+                x,y=(low_x+high_x)/2,(low_y+high_y)/2
+            radius=min(box.length,box.height)/6
+            shape=Solid(kind,f'Refino {len(self.refinement_regions)+1}',x,y,box.depth/2,
+                        box.length/4 if kind=='rectangle' else radius,box.height/3 if kind=='rectangle' else radius*.7,box.depth)
+            bulk=float(self.form['gmsh_size'][0].get().replace(',','.')) or max(box.length,box.height)/60
+            self._solid_dialog(shape,None,RefinementRegion(shape,bulk/3))
+        except ValueError as error:
+            self.geometry_error.set(str(error))
+
+    def edit_region(self):
+        selected=self._selected_region()
+        if selected is not None and not self.worker:
+            region=self.refinement_regions[selected]
+            self._solid_dialog(region.shape,selected,region)
+
+    @undoable
+    def remove_region(self):
+        selected=self._selected_region()
+        if selected is not None and not self.worker:
+            self.refinement_regions=self.refinement_regions[:selected]+self.refinement_regions[selected+1:]
+            self._show_regions();self.viewport.selected_solid=None;self._schedule_preview()
 
     def _box(self):
         dims = [float(self.form[key][0].get().replace(",", ".")) for key in ("length", "height", "depth")]
@@ -1374,10 +1556,10 @@ class Studio(GeometryUndo):
             self.solids = self.solids[:index] + self.solids[index + 1:]
             self._show_solids()
 
-    def _solid_dialog(self, solid, index):
+    def _solid_dialog(self, solid, index, refinement=None):
         dialog = tk.Toplevel(self.root)
         dialog.transient(self.root)
-        dialog.title(PRIMITIVES[solid.kind])
+        dialog.title('Região de refinamento · '+PRIMITIVES[solid.kind] if refinement else PRIMITIVES[solid.kind])
         dialog.grab_set()
         panel = ttk.Frame(dialog, padding=15)
         panel.pack(fill="both", expand=True)
@@ -1393,6 +1575,8 @@ class Studio(GeometryUndo):
             fields.extend((("a", "Semieixo X (m)"), ("b", "Semieixo Y (m)")))
         else:
             fields.append(("a", "Raio (m)"))
+        if refinement:
+            fields.extend((('cell_size','Tamanho de célula na região (m)'),('transition','Transição Gmsh (m; 0 = auto)')))
         if solid.kind in ("box", "cylinder", "cone", "prism"):
             fields.append(("c", "Extensão Z (m)"))
         elif solid.kind == "ellipsoid":
@@ -1400,7 +1584,7 @@ class Studio(GeometryUndo):
         values = {}
         for row, (key, label) in enumerate(fields):
             ttk.Label(panel, text=label).grid(row=row, column=0, sticky="w", pady=4, padx=(0, 14))
-            var = tk.StringVar(value=str(getattr(solid, key)))
+            var = tk.StringVar(value=str(getattr(refinement,key) if refinement and key in ('cell_size','transition') else getattr(solid, key)))
             ttk.Entry(panel, textvariable=var).grid(row=row, column=1, pady=4)
             values[key] = var
         error = tk.StringVar()
@@ -1411,11 +1595,25 @@ class Studio(GeometryUndo):
             try:
                 model = dict(vars(solid))
                 model.update({key: var.get().strip() if key == "name" else float(var.get().replace(",", "."))
-                              for key, var in values.items()})
+                              for key, var in values.items() if key not in ('cell_size','transition')})
                 updated = Solid(**model)
-                updated.check_domain(self._box())
+                if not self.external:
+                    updated.check_domain(self._box())
+                if refinement:
+                    region=replace(refinement,shape=updated,cell_size=float(values['cell_size'].get().replace(',','.')),
+                                   transition=float(values['transition'].get().replace(',','.')))
             except ValueError as exc:
                 error.set(str(exc))
+                return
+            if refinement:
+                selection=len(self.refinement_regions) if index is None else index
+                if index is None:self.refinement_regions+= (region,)
+                else:self.refinement_regions=self.refinement_regions[:index]+(region,)+self.refinement_regions[index+1:]
+                if self.external and self.form['method'][0].get()==MESH_METHODS['external']:
+                    self.form['method'][0].set(MESH_METHODS['external_tri']);self._mesh_method_selected()
+                elif self.form['method'][0].get()==MESH_METHODS['ogrid']:
+                    self.form['method'][0].set(MESH_METHODS['gmsh'])
+                dialog.destroy();self._show_regions(selection);self._schedule_preview()
                 return
             if index is None:
                 selection = len(self.solids)
@@ -1433,15 +1631,21 @@ class Studio(GeometryUndo):
     def _input(self, mesh_only=False):
         fields = {key: var.get().strip() for key, (var, _) in self.form.items()}
         planar = fields["mode"] == "2D"
-        method = self._option("method", MESH_METHODS, "uniform")
-        if method not in mesh_methods(planar, imported=self.external is not None,
+        choice = self._option("method", MESH_METHODS, "uniform")
+        if choice not in mesh_methods(planar, imported=self.external is not None,
                                       legacy=getattr(self, "_legacy_mesh_method", None)):
             raise ValueError("Escolha um método de malha compatível com a dimensão do projeto.")
+        method=mesh_backend(choice)
+        remesh=choice.startswith('external_')
         regime = self._flow_regime()
-        adaptive = planar and method in ADAPTIVE_METHODS and regime == "transient" and self.adaptive.get()
-        fitted_adaptive = adaptive and method in BODY_FITTED_ADAPTIVE_METHODS
+        adaptive = False
+        fitted_adaptive = adaptive and (method in BODY_FITTED_ADAPTIVE_METHODS or self.refinement_regions or self.refine_outer_walls.get())
         transient = regime == "transient" or regime.endswith("_transient")
         turbulent = regime not in ("steady", "transient")
+        if not mesh_only:
+            item=FLOW_CATALOG[self._option('flow_model',FLOW_MODELS,'laminar')]
+            reason=availability(item,planar=planar,version=self.backend.version,coupled=self.mode=='cfdem')
+            if reason:raise ValueError(reason)
 
         def number(key):
             return float(fields[key].replace(",", "."))
@@ -1453,15 +1657,18 @@ class Studio(GeometryUndo):
                               gy=number("gy") if method == "graded" else 1.0,
                               gz=number("gz") if method == "graded" and not planar else 1.0,
                               refinement=int(fields["refinement"]) if method in ("local", "snappy", "snappy2d") else 1,
-                              refine_band=number("refine_band") if method in ("local", "snappy2d", "gmsh") else 0.025,
+                              refine_band=number("refine_band") if method in ("local", "snappy2d", "gmsh") or remesh else 0.025,
                               radial_cells=int(fields["radial_cells"]) if method == "ogrid" else 16,
                               radial_grading=number("radial_grading") if method == "ogrid" else 3.0,
                               gmsh_algorithm=self._option("gmsh_algorithm", {key: value[0] for key, value
                                                                              in GMSH_ALGORITHMS.items()}, "delaunay")
-                              if method == "gmsh" else "delaunay",
+                              if method == "gmsh" or remesh else "delaunay",
                               gmsh_size=number("gmsh_size") if method in ("gmsh", "gmsh3d", "external") else 0.0,
-                              gmsh_wall_size=number("gmsh_wall_size") if method in ("gmsh", "gmsh3d") else 0.0,
-                              gmsh_quads=method == "gmsh" and self.gmsh_quads.get())
+                              gmsh_wall_size=number("gmsh_wall_size") if method in ("gmsh", "gmsh3d") or remesh else 0.0,
+                              gmsh_quads=(method == "gmsh" or remesh) and self.gmsh_quads.get(),remesh_import=remesh,
+                              refine_obstacles=self.refine_obstacles.get(),refine_outer_walls=planar and self.refine_outer_walls.get(),
+                              outer_wall_size=number('outer_wall_size') if planar and self.refine_outer_walls.get() else 0,
+                              outer_wall_band=number('outer_wall_band') if planar and self.refine_outer_walls.get() else .025)
             reconstruction = self._option("reconstruction", RECONSTRUCTION_MODES, "all")
             cores = None if mesh_only else int(fields["cores"])
             flow = self.saved_flow if mesh_only else Flow(
@@ -1491,14 +1698,17 @@ class Studio(GeometryUndo):
                 and reconstruction == "sample"
                 else self.saved_flow.reconstruction_frames,
             )
-            if (not planar or method not in ADAPTIVE_METHODS) and flow.adaptive:
+            if mesh_only and planar and flow.model.three_dimensional:
+                flow=replace(flow,adaptive=False,regime='transient')
+            if flow.adaptive:
                 flow = replace(flow, adaptive=False)
         except ValueError as error:
             if str(error).startswith(("could not convert", "invalid literal")):
                 raise ValueError("Preencha os valores numéricos e use inteiros para células e iterações.") from error
             raise
         return Project(fields["name"], geometry, mesh, flow, self.solids, self.boundary_roles, self.profile,
-                       self.parts, self.volume_roles, self.external, self.patch_pairs, self.dem_settings)
+                       self.parts, self.volume_roles, self.external, self.patch_pairs, self.dem_settings,
+                       self.gravity_panel.read(),self.refinement_regions)
 
     def _option(self, key, options, default):
         label = self.form[key][0].get()
@@ -1515,6 +1725,15 @@ class Studio(GeometryUndo):
     def _set_project_controls(self):
         is_open, busy = self.path is not None, self.worker is not None
         coupled = self.mode == "cfdem"
+        description=('Defina o fluido, suas propriedades e o acoplamento com as partículas.' if coupled else
+                     'Defina o fluido, suas propriedades e as condições do escoamento.')
+        self.physics_tabs.descriptions[str(self.fluid_page)]=description
+        if self.physics_tabs.select()==str(self.fluid_page):self.physics_tabs.description.set(description)
+        if coupled and str(self.insertion_panel) not in self.physics_tabs.tabs():
+            self.physics_tabs.add(self.insertion_panel, text="Partículas", description="Escolha onde e quando inserir. A prévia permite mover a região ou uma partícula com o mouse.")
+        elif not coupled and str(self.insertion_panel) in self.physics_tabs.tabs():
+            if self.physics_tabs.select()==str(self.insertion_panel):self.physics_tabs.select(self.fluid_page)
+            self.physics_tabs.forget(self.insertion_panel)
         if coupled and not self.dem_button.winfo_manager():
             self.dem_button.pack(fill="x", pady=(1, 4), after=self.fluid_button)
             self.dem_layout_button.pack(fill="x", pady=(1, 4), after=self.dem_button)
@@ -1535,6 +1754,15 @@ class Studio(GeometryUndo):
         imported = self.external is not None
         imported_cad = imported and not self.external["name"].lower().endswith(".msh")
         planar = self.form["mode"][0].get() != "3D"
+        compatible={key:label for key,label in FLOW_MODELS.items()
+                    if not availability(FLOW_CATALOG[key],planar=planar,version=self.backend.version,coupled=coupled)}
+        self.form['flow_model'][1].configure(values=tuple(compatible.values()))
+        if self.form['flow_model'][0].get() not in compatible.values():
+            self.form['flow_model'][0].set(FLOW_MODELS['laminar'])
+        for widget in (self.physics_display_modes,self.boundary_patch_picker):
+            if planar:widget.pack_forget()
+            elif not widget.winfo_manager():widget.pack(side='left',padx=(0,5),before=self.physics_periodic)
+        self.gravity_panel.set_context(planar=planar,coupled=coupled,editable=is_open and not busy)
         self.assembly_button.configure(state="normal" if is_open and not imported and not busy and not self.draw_mode else "disabled")
         for button in self.geometry_views:
             button.configure(state="normal" if is_open and not planar else "disabled")
@@ -1546,10 +1774,16 @@ class Studio(GeometryUndo):
         if self.primitive.get() not in names:
             self.primitive.set(names[0])
         self.add_solid_button.configure(state="normal" if is_open and not imported and not busy else "disabled")
+        region_state='normal' if is_open and planar and not busy else 'disabled'
+        self.add_region_button.configure(state=region_state)
+        self.region_picker.configure(state='readonly' if region_state=='normal' else 'disabled')
+        selected_region=self._selected_region() is not None
+        for button in (self.edit_region_button,self.remove_region_button):
+            button.configure(state='normal' if region_state=='normal' and selected_region else 'disabled')
         state = "normal" if is_open and not busy and self._selected_solid() is not None else "disabled"
         self.edit_solid_button.configure(state=state)
         self.remove_solid_button.configure(state=state)
-        self.viewport.manipulation_enabled = is_open and not imported and not busy and not self._uses_assembly()
+        self.viewport.manipulation_enabled = is_open and (not imported or bool(self.refinement_regions)) and not busy and not self._uses_assembly()
         self.solid_help.configure(text=
             self._path_help() if self.draw_mode else
             "Em 2D, os sólidos atravessam a espessura. Ajuste suas fronteiras na aba Física." if planar else
@@ -1557,23 +1791,29 @@ class Studio(GeometryUndo):
         available = mesh_methods(planar, imported=imported, legacy=getattr(self, "_legacy_mesh_method", None))
         custom = self.profile or any(solid.kind == "polygon" or solid.edge_roles for solid in self.solids)
         if planar and custom and not imported:
-            available = {"gmsh": MESH_METHODS["gmsh"]}
+            available = {key:MESH_METHODS[key] for key in ('gmsh','gmsh_quad','gmsh_bamg')}
         method_var, method_selector = self.form["method"]
         method_selector.configure(values=tuple(available.values()))
         if method_var.get() not in available.values():
             method_var.set(available["external" if imported else "gmsh" if planar and custom else "uniform"])
-        method = self._option("method", available, "uniform")
+        choice=self._option("method", available, "uniform")
+        method = mesh_backend(choice)
+        remesh=choice.startswith('external_')
         graded = method == "graded"
-        gmsh = method in ("gmsh", "gmsh3d")
+        gmsh = method in ("gmsh", "gmsh3d") or remesh
         for key in ("nx", "ny", "nz"):
             self._visible_field(key, not gmsh and not imported and (key != "nz" or not planar), self.mesh_help)
         self._visible_field("gmsh_size", gmsh or imported_cad, self.mesh_help)
         self._visible_field("gmsh_wall_size", gmsh, self.mesh_help)
         self._visible_field("gmsh_tools", gmsh or imported_cad, self.mesh_help)
-        self._visible_field("gmsh_algorithm", method == "gmsh", self.mesh_help)
+        self._visible_field("gmsh_algorithm", method == "gmsh" or remesh, self.mesh_help)
+        for key in ('outer_wall_size','outer_wall_band'):
+            self._visible_field(key,planar and self.refine_outer_walls.get() and method!='ogrid',self.mesh_help)
+        for widget in (self.outer_refine_toggle,self.obstacle_refine_toggle):
+            widget.configure(state='normal' if is_open and not busy and planar and method!='ogrid' else 'disabled')
         for widget in (self.gmsh_picker, self.gmsh_quad_check, self.mesh_periodic, *self.periodic_buttons):
             widget.configure(state="normal" if is_open and not busy else "disabled")
-        for widget in (self.gmsh_quad_check, self.mesh_periodic, *self.periodic_buttons):
+        for widget in (self.mesh_periodic, *self.periodic_buttons):
             if method in ("gmsh3d", "external"):
                 widget.configure(state="disabled")
         for axis, button in zip((0, 2), self.periodic_buttons):
@@ -1589,20 +1829,20 @@ class Studio(GeometryUndo):
         self._visible_field("gy", graded, self.mesh_help)
         self._visible_field("gz", graded and not planar, self.mesh_help)
         self._visible_field("refinement", method in ("local", "snappy", "snappy2d"), self.mesh_help)
-        self._visible_field("refine_band", method in ("local", "snappy2d", "gmsh"), self.mesh_help)
+        self._visible_field("refine_band", method in ("local", "snappy2d", "gmsh") or remesh, self.mesh_help)
         self._visible_field("radial_cells", method == "ogrid", self.mesh_help)
         self._visible_field("radial_grading", method == "ogrid", self.mesh_help)
         self.mesh_help.configure(text={
             "gmsh": "Use 0 para definir tamanhos automaticamente. A faixa controla a transição perto dos sólidos.",
             "gmsh3d": "Use Montar com formas para definir o volume. Tetraedros com tamanhos em metros (0 = automático).",
-            "uniform": "Espaçamento uniforme em cada eixo.",
-            "graded": "Razão entre a última e a primeira célula. 1 mantém o eixo uniforme.",
-            "local": "Subdivide as células de uma faixa ao redor dos obstáculos no plano XY.",
+            "uniform": "Base uniforme. Paredes e regiões vermelhas podem receber refino local em XY.",
+            "graded": "Razão entre a última e a primeira célula. 1 mantém a base uniforme. Aceita refino em paredes e regiões.",
+            "local": "Subdivide células em XY junto aos obstáculos, paredes externas e regiões habilitadas.",
             "snappy2d": "Ajusta uma lâmina 3D aos obstáculos e extrai a malha XY em uma camada.",
             "snappy": "Exige domínio 3D e obstáculos. Refina e ajusta a malha às superfícies.",
             "ogrid": "2D com um círculo ou elipse. Aumente a concentração para adensar as células junto ao contorno.",
-            "external": (f"{self.external['name']} • " + ("Regenere com o tamanho geral escolhido."
-                         if imported_cad else "A resolução vem do MSH.")) if imported else "",
+            "external": (f"{self.external['name']} • " + ("Regera pelos contornos, com refino local e os mesmos grupos de fronteira."
+                         if remesh else "Selecione uma opção de regeração para refinar paredes ou regiões." if not imported_cad else "Regenere com o tamanho geral escolhido.")) if imported else "",
         }[method])
         regime = self._flow_regime()
         transient = regime == "transient" or regime.endswith("_transient")
@@ -1612,7 +1852,7 @@ class Studio(GeometryUndo):
             self._visible_field(key, transient, self.field_rows["non_orthogonal"])
         self._visible_field("max_courant", transient and regime != "transient", self.field_rows["outer_correctors"])
         try:
-            parallel = transient and int(self.form["cores"][0].get()) > 1
+            parallel = int(self.form["cores"][0].get()) > 1
         except ValueError:
             parallel = False
         reconstruction = self._option("reconstruction", RECONSTRUCTION_MODES, "all")
@@ -1623,21 +1863,22 @@ class Studio(GeometryUndo):
                 self.reconstruction_help.pack(anchor="w", pady=(0, 4), before=self.gpu_toggle)
             self.reconstruction_help.configure(text=(
                 "Para ver a série completa no ParaView, use Case Type → Decomposed Case."
-                if reconstruction == "latest" else "Quadros distribuídos pela série, incluindo o último."))
+                if reconstruction == "latest" else "Lê processorN diretamente em Resultados; não executa reconstructPar."
+                if reconstruction=='decomposed' else "Quadros distribuídos pela série, incluindo o último."))
         else:
             self.reconstruction_help.pack_forget()
         adaptive_reason = (
             "Abra um projeto 2D." if not is_open else
-            "Selecione uma malha 2D compatível." if not planar or method not in ADAPTIVE_METHODS else
+            "Refino automático disponível apenas no laminar 2D." if not planar or method not in ADAPTIVE_METHODS else
             "Selecione Laminar e Transiente." if regime != "transient" else ""
         )
         adaptive_available = not adaptive_reason
         self.adaptive_availability.configure(text=adaptive_reason)
         self.adaptive_toggle.configure(state="normal" if adaptive_available and not busy else "disabled")
-        show_adaptive = adaptive_available and self.adaptive.get()
+        show_adaptive = False
         for key in ("adapt_interval", "adapt_passes"):
             self._visible_field(key, show_adaptive, self.solver_title)
-        fitted = method in BODY_FITTED_ADAPTIVE_METHODS
+        fitted = method in BODY_FITTED_ADAPTIVE_METHODS or self.refinement_regions or self.refine_outer_walls.get()
         self._visible_field("adapt_threshold", show_adaptive and not fitted, self.solver_title)
         for key in ("adapt_gradient", "adapt_coarsen_gradient", "adapt_refine_percent", "adapt_help"):
             self._visible_field(key, show_adaptive and fitted, self.solver_title)
@@ -1648,8 +1889,11 @@ class Studio(GeometryUndo):
             "Passos de tempo" if transient else "Iterações máximas")
         model = self._option("flow_model", FLOW_MODELS, "laminar")
         solver = "CFD–DEM" if coupled else "pimpleFoam" if transient else "simpleFoam"
-        self.solver_name.set(solver if model == "laminar" else f"{solver} · {'URANS' if transient else 'RANS'}")
-        self.model_help.configure(text=self._model_descriptions[model])
+        item=FLOW_CATALOG[model]
+        family='URANS' if item.family=='RANS' and transient else item.family
+        self.solver_name.set(solver if model == "laminar" else f"{solver} · {family}")
+        reason=availability(item,planar=planar,version=self.backend.version,coupled=coupled)
+        self.model_help.configure(text=f'Custo típico: {item.cost_label.lower()} · ordem aproximada. {item.description} '+reason)
         gpu_available = bool(getattr(self.backend, "gpu_bashrc", "") and self.backend.version == "2606")
         self.gpu_toggle.configure(state="normal" if is_open and not busy and (gpu_available or self.use_gpu.get())
                                   else "disabled")
@@ -1657,11 +1901,13 @@ class Studio(GeometryUndo):
                                 "Requer OpenFOAM v2606 compilado com GPU e configurado ao iniciar.")
         for key, (_, widget) in self.form.items():
             editable = is_open and not busy and (key != "nz" or not planar)
-            if imported and (key in ("mode", "length", "height", "method") or (key == "depth" and not planar)):
+            if imported and (key in ("mode", "length", "height") or (key == "depth" and not planar)):
                 editable = False
             widget.configure(state=("readonly" if key in ("mode", "method", "flow_model", "time_mode",
                                                            "gmsh_algorithm", "reconstruction") else "normal")
                              if editable else "disabled")
+        if item.transient_only:
+            self.form['time_mode'][1].configure(state='disabled')
         project_state = "normal" if is_open and not busy else "disabled"
         for widget in (self.fluid_button, self.rheology_button, self.mu_button, self.mesh_suggestion):
             widget.configure(state=project_state)
@@ -1687,13 +1933,15 @@ class Studio(GeometryUndo):
         self.menus["Ajuda"].entryconfigure("Diagnóstico do OpenFOAM", state="disabled" if busy else "normal")
         self.mesh_cancel_button.configure(state="normal" if busy and self.operation == "mesh" else "disabled")
         self.cancel_button.configure(state="normal" if busy and self.operation in ("simulation", "coupled") else "disabled")
+        self.stop_button.configure(state="normal" if busy and self.operation in ("simulation", "coupled") and not self.stop.is_set() else "disabled")
 
     def _show_report(self, item):
         self.case = item[0] if item else None
         project = self.mesh_viewport.project
         self._refresh_3d_views(project, self.case)
         mesh = (self.case / "constant/polyMesh" if self.case and project
-                and project.geometry.planar and project.mesh.method in ("ogrid", "local", "snappy2d", "gmsh") else None)
+                and project.geometry.planar and (project.mesh.method in ("ogrid", "local", "snappy2d", "gmsh") or
+                                                 project.refinement_regions or project.mesh.refine_outer_walls) else None)
         try:
             self.mesh_viewport.set_mesh_result(mesh)
         except (OSError, ValueError) as error:
@@ -1771,7 +2019,7 @@ class Studio(GeometryUndo):
                 except (OSError, ValueError, KeyError, IndexError) as error:
                     self._put(self.console, f"Vista 3D indisponível: {error}\n")
             self.mesh_volume.schedule()
-        if imported and self.cad_mesh:
+        if imported and self.cad_mesh and volume:
             src = self.cad_surface_path
             view = self.import_geometry_view
             if getattr(view, "source", None) != src:
@@ -1788,6 +2036,8 @@ class Studio(GeometryUndo):
             self.import_geometry_view.pack_forget()
             if not self.viewport.winfo_manager():
                 self.viewport.pack(fill="both", expand=True, before=self.solid_help)
+            self._imported_refinement_context(project)
+            self.viewport.schedule()
         if cad and self.cad_patch_roles:
             if not self.import_groups.winfo_manager():
                 self.import_groups.pack(anchor="w", pady=4, before=self.cad_boundary_view
@@ -1834,7 +2084,7 @@ class Studio(GeometryUndo):
         self.boundary_patch_picker.configure(values=names)
         if self.boundary_patch.get() not in names and names:
             self.boundary_patch.set(names[0])
-        mode = self.physics_view_mode.get()
+        mode = 'Todos os contornos' if self.form['mode'][0].get()=='2D' else self.physics_view_mode.get()
         obstacles = {p for _,found in getattr(self,"mesh_obstacles",()) for p in found}
         inside = obstacles or (set(names)-outer_patches(data))
         visible = ({self.boundary_patch.get()} if mode == "Face selecionada" else
@@ -1994,13 +2244,15 @@ class Studio(GeometryUndo):
             return
         case, result = item
         transient = result.get("transient", result.get("regime") == "transient")
-        status = ("Simulação transiente concluída" if transient else
+        status = ("Simulação parada com resultados parciais" if result.get("stopped") else "Simulação transiente concluída" if transient else
                   "Convergência atingida" if result["converged"] else "Convergência não confirmada pelo solver")
         stamp = f"t = {result['time']} s" if transient else f"iteração {result['time']}"
         if self.worker is None:
             self.solver_state.set(f"{status} · {stamp}")
         lines = [status, f"Último resultado gravado · {stamp}", case.name, ""]
-        if self.solution_reconstruction:
+        if self.solution_reconstruction and self.solution_reconstruction.get('mode')=='decomposed':
+            lines.extend([f"Leitura direta MPI · {self.solution_reconstruction['frames']} instantes · sem reconstrução",''])
+        elif self.solution_reconstruction:
             frames = self.solution_reconstruction["frames"]
             lines.extend([f"Tempos reconstruídos no FoamStudio: {frames}",
                           "Série completa no ParaView: Case Type → Decomposed Case → Apply.", ""])
@@ -2027,7 +2279,7 @@ class Studio(GeometryUndo):
             _, result = item
             cfd = self.solution_case
             if previous != self.coupled_result or self.field_viewer.case != cfd:
-                times = field_times(cfd)
+                times = CaseFields(cfd).times
                 selected_reconstruction = result.get("reconstruction_mode") in ("latest", "sample")
                 if selected_reconstruction:
                     times = [time for time in times if float(time) > 0]
@@ -2056,10 +2308,17 @@ class Studio(GeometryUndo):
             final_count = result.get("particles_final", len(self.field_viewer.markers.get(result["cfd_output"], ())))
             label = "Vy do centro de massa" if result.get("velocity_statistic") == "center_of_mass" else "Vy da partícula"
             final_line = f"{label} no instante final: {speed:.6g} m/s" if final_count else "Sem partículas no quadro final."
-            message = (f"CFD–DEM concluído em t = {result['cfd_output']} s\n"
-                       f"{result['exchanges']} trocas · {result['cells']:,} células\n"
-                       f"{result['particles']} inseridas · {final_count} no quadro final\n{final_line}")
-            if "reconstructed_frames" in result:
+            state = "parado com resultados parciais" if result.get("stopped") else "concluído"
+            exchanges = (f"{result.get('exchanges_completed', '?')} de {result['exchanges']}" if result.get("stopped")
+                         else str(result["exchanges"]))
+            message = (f"CFD–DEM {state} em t = {result['cfd_output']} s\n"
+                       f"{exchanges} trocas · {result['cells']:,} células\n"
+                       f"{result.get('particles_inserted', result['particles'])} inseridas · {final_count} no quadro final\n"
+                       + (f"{result['insertions_skipped']} inserções omitidas por local ocupado.\n" if result.get('insertions_skipped') else "")
+                       + final_line)
+            if result.get('reconstruction_mode')=='decomposed':
+                message+=f"\nLeitura direta MPI · {result.get('available_frames',0)} instantes · sem reconstrução"
+            elif "reconstructed_frames" in result:
                 message += f"\nQuadros CFD reconstruídos: {result['reconstructed_frames']}"
             if result.get("solver") and result.get("coupling_mode") in COUPLING_LABELS:
                 message += f"\n{result['solver']} · {COUPLING_LABELS[result['coupling_mode']]}"
@@ -2134,6 +2393,8 @@ class Studio(GeometryUndo):
                      width=31).grid(row=row, column=1, sticky="ew", pady=3)
         ttk.Label(panel, textvariable=layout_hint,
                   wraplength=410).pack(anchor="w", pady=6)
+        ttk.Label(panel, text="O DEM segue as faces periódicas do CFD em X/Y/Z.",
+                  wraplength=440).pack(anchor="w",pady=(0,5))
         details = tk.StringVar(master=dialog)
         ttk.Label(panel, textvariable=details, wraplength=440, justify="left").pack(anchor="w", pady=(0, 8))
 
@@ -2158,7 +2419,8 @@ class Studio(GeometryUndo):
                 cylinder = thickness and settings.coupling in ("auto", "resolved")
                 estimate = dem_sizing(settings, cfd_dt=flow.delta_t, inlet_speed=flow.inlet_speed,
                                       kinematic_viscosity=flow.viscosity, fluid_density=flow.density,
-                                      min_cell_volume=volume, cylinder_thickness=thickness if cylinder else None)
+                                      min_cell_volume=volume, cylinder_thickness=thickness if cylinder else None,
+                                      gravity_m_s2=math.hypot(*project.gravity_settings.vector))
                 regime = "resolved" if cylinder else settings.coupling
                 if volume:
                     regime, size_ratio, _, _, _ = coupling_regime(settings, flow.density, volume, thickness=thickness)
@@ -2279,7 +2541,10 @@ class Studio(GeometryUndo):
                     raise ValueError("No CFD 3D, informe X Y Z para cada partícula.")
                 exits = current.exit_patches if needs_mesh else tuple(ports[i] for i in port_list.curselection())
                 use_positions = bool(points) and (current.use_positions or points != current.positions_m)
-                self.dem_settings = replace(current, positions_m=points, exit_patches=exits, use_positions=use_positions)
+                changes = dict(positions_m=points, exit_patches=exits, use_positions=use_positions)
+                if points != current.positions_m:
+                    changes.update(insertion_pattern="mesh", insertion_mode="initial", insertion_events=())
+                self.dem_settings = replace(current, **changes)
             except ValueError as error:
                 messagebox.showerror("Posições e saídas DEM", str(error), parent=dialog)
                 return
@@ -2295,6 +2560,16 @@ class Studio(GeometryUndo):
         if name:
             try:
                 Path(name).write_text(PARTICLE_TEMPLATE, encoding="utf-8")
+            except OSError as error:
+                messagebox.showerror("Salvar exemplo", str(error), parent=self.root)
+
+    def _save_insertion_template(self):
+        name = filedialog.asksaveasfilename(parent=self.root, initialdir=self.workspace,
+                                           title="Salvar inserção programada", initialfile="insercao.py",
+                                           defaultextension=".py", filetypes=[("Script Python", "*.py")])
+        if name:
+            try:
+                Path(name).write_text(INSERTION_TEMPLATE, encoding="utf-8")
             except OSError as error:
                 messagebox.showerror("Salvar exemplo", str(error), parent=self.root)
 
@@ -2357,6 +2632,14 @@ class Studio(GeometryUndo):
         self.style.configure("RailCaption.TLabel", background=panel, foreground=muted, font=("Segoe UI", 8, "bold"))
         self.style.configure("Page.TLabel", foreground=text, font=("Segoe UI Variable", 25, "bold"))
         self.style.configure("Section.TLabel", foreground=muted, font=("Segoe UI Variable", 10, "bold"))
+        self.style.configure("Muted.TLabel", foreground=muted)
+        self.style.configure("SectionNav.TFrame", background=panel)
+        self.style.configure("Section.TNotebook", borderwidth=0)
+        self.style.configure("Section.TButton", background=panel, foreground=muted, padding=(16, 10), anchor="center", font=("Segoe UI", 10))
+        self.style.map("Section.TButton", background=[("active", active)], foreground=[("active", text)])
+        self.style.configure("Selected.Section.TButton", background=focus, foreground=background,
+                             padding=(16, 10), font=("Segoe UI", 10, "bold"), anchor="center")
+        self.style.map("Selected.Section.TButton", background=[("active", focus)], foreground=[("active", background)])
         self.style.configure("Status.TLabel", background=panel, foreground=muted)
         self.style.configure("TButton", padding=(11, 6), background=panel, foreground=text, relief="flat",
                              borderwidth=0, bordercolor=panel, lightcolor=panel, darkcolor=panel)
@@ -2390,7 +2673,8 @@ class Studio(GeometryUndo):
                        foreground=[("readonly", text), ("disabled", muted)])
         self.style.map("TSpinbox", fieldbackground=[("readonly", panel), ("disabled", background)])
         self.style.configure("TNotebook", borderwidth=0, tabmargins=0)
-        self.style.map("TNotebook.Tab", background=[("selected", panel), ("active", active)])
+        self.style.map("TNotebook.Tab", background=[("selected", focus), ("active", active)],
+                       foreground=[("selected", background), ("!selected", muted)])
         self.style.configure("TNotebook.Tab", padding=(18, 10), foreground=text, borderwidth=0)
         self.style.configure("Workspace.TNotebook", borderwidth=0)
         self.style.configure("Treeview", background=panel, fieldbackground=panel, foreground=text, rowheight=29, borderwidth=0)
@@ -2418,6 +2702,12 @@ class Studio(GeometryUndo):
         for view in (self.mesh_volume, self.cad_boundary_view, self.import_geometry_view):
             view.dark = self.dark
             view.schedule()
+        self.fluid_form.canvas.configure(background=background)
+        self.geometry_form.canvas.configure(background=background)
+        self.mesh_form.canvas.configure(background=background)
+        self.region_list.configure(background=panel,foreground='#f26b73',selectbackground=active,selectforeground='#ff9ba1')
+        self.insertion_panel.set_theme(self.dark)
+        self.gravity_panel.set_theme(self.dark)
 
     def toggle_theme(self):
         self.dark = not self.dark
@@ -2461,7 +2751,8 @@ class Studio(GeometryUndo):
             messagebox.showerror("Abrir projeto", str(error))
             return
         self.path = path
-        self._switch_mode("cfdem" if self.mode == "cfdem" or project.dem else "cfd")
+        target=self.mode if self.mode in ('cfd','cfdem') else 'cfdem' if project.dem else 'cfd'
+        self._switch_mode(target)
         self._apply_project_form(project)
         prior = [name for name in self.settings.get("recent", []) if name != str(path)]
         self.settings["recent"] = [str(path), *prior][:10]
@@ -2479,8 +2770,10 @@ class Studio(GeometryUndo):
         self.boundary_view.selected = None
         self.saved_flow = project.flow
         self.dem_settings = project.dem
+        self.gravity_panel.load(project.gravity_settings)
         self._legacy_mesh_method = project.mesh.method
         self.solids = project.solids
+        self.refinement_regions=project.refinement_regions
         self.parts = project.parts
         self.volume_roles = project.volume_roles
         self.patch_pairs = project.patch_pairs
@@ -2501,12 +2794,15 @@ class Studio(GeometryUndo):
         values.pop("rheology")
         values.pop("rheology_coeffs")
         self.use_gpu.set(values.pop("use_gpu"))
-        self.adaptive.set(values.pop("adaptive"))
+        values.pop('adaptive');self.adaptive.set(False)
         self.gmsh_quads.set(values.pop("gmsh_quads"))
-        values["method"] = MESH_METHODS[project.mesh.method]
+        self.refine_obstacles.set(values.pop('refine_obstacles'))
+        self.refine_outer_walls.set(values.pop('refine_outer_walls'))
+        values.pop('remesh_import')
+        values["method"] = MESH_METHODS[mesh_choice(project.mesh)]
         values["gmsh_algorithm"] = GMSH_ALGORITHMS[project.mesh.gmsh_algorithm][0]
         regime = values.pop("regime")
-        model = regime.removesuffix("_transient") if project.flow.ras_model else "laminar"
+        model = project.flow.model.key
         values["flow_model"] = FLOW_MODELS[model]
         values["time_mode"] = "Transiente" if project.flow.transient else "Permanente"
         for key, value in values.items():
@@ -2857,18 +3153,28 @@ class Studio(GeometryUndo):
             def solve():
                 if coupled:
                     return run_coupled_project(project_path, project, self.backend, profile,
-                                               lambda line: self.events.put(("log", line)), self.cancel)
+                                               lambda line: self.events.put(("log", line)), self.cancel, stop=self.stop)
                 case, result = run_simulation(project_path, project, self.backend,
-                                              lambda line: self.events.put(("log", line)), self.cancel)
+                                              lambda line: self.events.put(("log", line)), self.cancel, stop=self.stop)
                 label = (f"t = {result['time']} s" if transient else
                          "convergência atingida" if result["converged"] else "convergência não confirmada")
-                return f"Simulação concluída · {label} · {case.name}"
+                state = "parada com resultados parciais" if result.get("stopped") else "concluída"
+                return f"Simulação {state} · {label} · {case.name}"
 
             self._start("coupled" if coupled else "simulation", solve)
+
+    def stop_simulation(self):
+        if self.worker is not None and self.operation in ("simulation", "coupled", "cfdem"):
+            self.stop.set()
+            self.stop_button.configure(state="disabled")
+            self.cfdem_panel.stop.configure(state="disabled")
+            self.status.set("Parando: aguardando gravar o passo atual e preparar os resultados…")
+            self.solver_state.set("Parada solicitada · gravando resultados…")
 
     def _start(self, operation, function):
         self.operation = operation
         self.cancel.clear()
+        self.stop.clear()
         if operation == "cfdem":
             self.cfdem_panel.tabs.select(self.cfdem_panel.log_page)
             self._put(self.cfdem_panel.console, "", replace=True)
@@ -2928,7 +3234,7 @@ class Studio(GeometryUndo):
                 if self.operation == "coupled" and isinstance(value, tuple):
                     self.tabs.select(self.results)
                     self._show_coupled_result(value)
-                    value = "Simulação CFD–DEM concluída."
+                    value = "Simulação CFD–DEM parada com resultados parciais." if value[1].get("stopped") else "Simulação CFD–DEM concluída."
                 elif self.operation == "coupled":
                     self.solver_state.set(value)
                 elif self.operation == "cfdem" and isinstance(value, Path):
@@ -2948,6 +3254,7 @@ class Studio(GeometryUndo):
                 elif self.operation == "particle_script" and isinstance(value, DemSettings):
                     self.dem_settings = value
                     self.tabs.select(self.physics)
+                    self.physics_tabs.select(self.insertion_panel)
                     self._schedule_preview()
                     value = f"{value.particles} posições DEM importadas · salve o projeto para gravar"
                 elif self.operation == "script" and isinstance(value, Project):
@@ -2959,7 +3266,8 @@ class Studio(GeometryUndo):
                 if self.operation == "mesh" and value.startswith("Verificação concluída"):
                     self._refresh_preview()
                     self.tabs.select(self.quality)
-                if self.operation == "simulation" and value.startswith("Simulação concluída"):
+                if self.operation == "simulation" and value.startswith(("Simulação concluída", "Simulação parada")):
+                    self.tabs.select(self.results)
                     self._show_solution(self._load_solution(self._input()))
                 elif self.operation == "simulation":
                     self.solver_state.set(value)
@@ -2973,7 +3281,7 @@ class Studio(GeometryUndo):
             self._update_solver_graph()
             step = (f"t = {self.solver_history.time:g} s" if self.residual_plot.transient else
                     f"iteração {self.solver_history.time:g}")
-            self.solver_state.set(f"Executando {self.run_solver} · {step}")
+            self.solver_state.set(f"Parando e gravando · {step}" if self.stop.is_set() else f"Executando {self.run_solver} · {step}")
         self.root.after(16 if self.worker else 70, self._poll)
 
     def open_paraview(self):
@@ -2982,7 +3290,7 @@ class Studio(GeometryUndo):
         if self.coupled_result:
             try:
                 cfd = self.solution_case
-                times = field_times(cfd)
+                times = CaseFields(cfd).times
                 marker, particles = paraview_case(self.coupled_result, times, self.field_viewer.markers,
                                                   dem_samples(self.coupled_result / "DEM/post/velocity.txt"),
                                                   trajectory=self.dem_trajectory)
@@ -3036,7 +3344,12 @@ class Studio(GeometryUndo):
                 messagebox.showinfo("Série transiente no ParaView",
                                     "No painel Properties, selecione Case Type → Decomposed Case e clique em Apply.",
                                     parent=self.root)
-            subprocess.Popen([binary, f"--data={marker.resolve()}", *(str(path.resolve()) for path in additional_data)])
+            scene = marker.parent.parent / "foamlsn-paraview/abrir_foamlsn.py"
+            if additional_data and scene.is_file():
+                command = [binary, f"--script={scene.resolve()}"]
+            else:
+                command = [binary, f"--data={marker.resolve()}", *(str(path.resolve()) for path in additional_data)]
+            subprocess.Popen(command)
         except OSError as error:
             messagebox.showerror("ParaView", str(error))
             return

@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
 set -eo pipefail
+jobs=${FOAMLSN_BUILD_JOBS:-2}
+if [[ ! $jobs =~ ^[1-9][0-9]*$ ]]; then
+    echo "FOAMLSN_BUILD_JOBS deve ser um inteiro positivo." >&2
+    exit 2
+fi
 
 driver=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/foamstudio/cfdem_smoke.sh
 profile_template=$(dirname -- "$driver")/../cfdem-profile.sh
@@ -47,10 +52,20 @@ exec > >(tee -a "$root/install.log") 2>&1
 phase='dependências do Ubuntu'
 trap 'rc=$?; if ((rc)); then printf "\nFalha em %s (código %s). Log em %s/install.log\n" "$phase" "$rc" "$root"; fi' EXIT
 echo "Instalando CFD–DEM em $root. A primeira compilação pode demorar."
-sudo -v
-sudo apt-get update
-sudo apt-get install -y --no-install-recommends ca-certificates git build-essential flex bison \
-    zlib1g-dev libreadline-dev libncurses-dev openmpi-bin libopenmpi-dev python3
+# A retry should reuse installed prerequisites without prompting for sudo again.
+packages=(ca-certificates git build-essential flex bison libfl-dev zlib1g-dev libreadline-dev
+          libncurses-dev openmpi-bin libopenmpi-dev python3)
+missing=()
+for package in "${packages[@]}"; do
+    if [[ $(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null || true) != installed ]]; then
+        missing+=("$package")
+    fi
+done
+if ((${#missing[@]})); then
+    sudo -v
+    sudo apt-get update
+    sudo apt-get install -y --no-install-recommends "${packages[@]}"
+fi
 
 checkout() {
     local name=$1 repo=$2 commit=$3 dest="$root/$1"
@@ -83,8 +98,21 @@ phase='compilação do LIGGGHTS'
         sed -e '1,10d' -e 's/^USE_VTK *=.*/USE_VTK = "OFF"/' \
             -e 's/^USE_SUPERQUADRICS *=.*/USE_SUPERQUADRICS = "OFF"/' \
             MAKE/Makefile.user_default > MAKE/Makefile.user
+        # This pinned LIGGGHTS revision leaves mesh/vtk unguarded even with
+        # USE_VTK=OFF. Match the guards used by its other optional VTK dumps.
+        python3 - <<'PY'
+from pathlib import Path
+marker = "// FOAMLSN_OPTIONAL_VTK"
+for name in ("dump_mesh_vtk.cpp", "dump_mesh_vtk.h"):
+    path = Path(name)
+    data = path.read_text()
+    if marker not in data:
+        path.write_text(f"#ifdef LAMMPS_VTK {marker}\n" + data + "\n#endif // LAMMPS_VTK\n")
+PY
         make makeshlib
-        make -j 2 -f Makefile.shlib auto MPI_TYPE=OpenMPI "MPI_LIB=$(mpicxx --showme:libdirs | cut -d' ' -f1)" \
+        # The shared-library target omits the contact-model generation step.
+        sh Make.sh models
+        make -j "$jobs" -f Makefile.shlib auto MPI_TYPE=OpenMPI "MPI_LIB=$(mpicxx --showme:libdirs | cut -d' ' -f1)" \
             'MPI_CCFLAGS_USR=-O2 -Wno-unused-result'
         test -s libliggghts.so
     fi
@@ -92,14 +120,18 @@ phase='compilação do LIGGGHTS'
 
 phase='compilação do OpenFOAM 6'
 set --
+# The pinned Foundation 6 rules hard-code C++11; GCC 13 on Ubuntu 24.04
+# requires the C++14 build recommended by CFDEM's compatibility update.
+sed -i 's/-std=c++11/-std=c++14/g' "$root/OpenFOAM-6/wmake/rules/linux64Gcc/c++"
+export WM_CXX_STD=c++14
 source "$profile"
-export WM_NCOMPPROCS=2
+export WM_NCOMPPROCS="$jobs"
 cd "$WM_PROJECT_DIR"
 make -C wmake/src
 (
     cd src
     Pstream/Allwmake libso
-    OSspecific/POSIX/Allwmake libso
+    OSspecific/POSIX/Allwmake libo
     for library in OpenFOAM fileFormats surfMesh triSurface meshTools; do
         wmake libso "$library"
     done

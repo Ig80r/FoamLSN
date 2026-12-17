@@ -9,9 +9,11 @@ from .geometry import FACE_NAMES
 from .quality import NUMBER
 
 
-FIELD_ORDER = ("Ux", "Uy", "Uz", "p", "k", "omega", "epsilon")
+FIELD_ORDER = ("Ux", "Uy", "Uz", "p", "k", "omega", "epsilon",'nuTilda','kt','kl','q','zeta',
+               'gammaInt','ReThetat','phit','f','v2','flm','fmm','Rxx','Rxy','Rxz','Ryy','Ryz','Rzz')
+FIELD_PATTERN='|'.join(FIELD_ORDER)
 TIME = re.compile(rf"^Time\s*=\s*({NUMBER})\s*$", re.I)
-RESIDUAL = re.compile(rf"Solving for (Ux|Uy|Uz|p|k|omega|epsilon),\s*Initial residual\s*=\s*({NUMBER})\s*,", re.I)
+RESIDUAL = re.compile(rf"Solving for ({FIELD_PATTERN}),\s*Initial residual\s*=\s*({NUMBER})\s*,", re.I)
 CONTINUITY = re.compile(
     rf"time step continuity errors\s*:\s*sum local\s*=\s*({NUMBER}),"
     rf"\s*global\s*=\s*({NUMBER}),\s*cumulative\s*=\s*({NUMBER})", re.I,
@@ -19,7 +21,7 @@ CONTINUITY = re.compile(
 COURANT = re.compile(rf"Courant Number mean:\s*\S+\s+max:\s*({NUMBER})", re.I)
 COURANT_VALUES = re.compile(rf"Courant Number mean:\s*({NUMBER})\s+max:\s*({NUMBER})", re.I)
 FINAL_RESIDUAL = re.compile(
-    rf"Solving for (Ux|Uy|Uz|p|k|omega|epsilon),.*?Final residual\s*=\s*({NUMBER})\s*,", re.I,
+    rf"Solving for ({FIELD_PATTERN}),.*?Final residual\s*=\s*({NUMBER})\s*,", re.I,
 )
 SURFACE_VALUES = re.compile(
     rf"^(areaAverage|sum)\s*\(\s*([^)]*)\s*\)\s*of\s+(p|phi)\s*=\s*({NUMBER})(?:\s|$)", re.I,
@@ -244,26 +246,24 @@ def patch_fluxes(path: Path, patch_sizes: dict) -> dict:
     data = path.read_text(encoding="ascii")
     flux = {}
     for patch, n_faces in patch_sizes.items():
-        match = re.search(rf"^\s*{patch}\s*\{{[^{{}}]*?\bvalue\s+([^;]+);", data, re.M)
+        match = re.search(rf"^\s*{re.escape(patch)}\s*\{{[^{{}}]*?\bvalue\s+([^;]+);", data, re.M)
         if match:
             flux[patch] = math.fsum(read_values(match[1].strip(), "scalar", n_faces))
     return flux
 
 
 def summarize(case: Path, project, n_cells=None, boundary=None) -> dict:
-    latest = max(
-        (path for path in case.iterdir() if path.is_dir()
-         and re.fullmatch(NUMBER, path.name, re.I) and float(path.name) > 0
-         and (path / "U").is_file() and (path / "p").is_file()),
-        key=lambda path: float(path.name), default=None,
-    )
-    if latest is None:
+    from .case_fields import CaseFields
+    fields=CaseFields(case,decomposed=True if project.flow.decomposed_results else None)
+    times=[t for t in fields.times if float(t)>0]
+    if not times:
         raise RuntimeError("O solver terminou sem salvar os campos U e p após a inicialização.")
+    latest=case/times[-1]
     nx, ny = project.mesh.nx, project.mesh.ny
     nz = 1 if project.geometry.planar else project.mesh.nz
     count = nx * ny * nz if n_cells is None else n_cells
-    speed = internal_values(latest / "U", "vector", count)
-    pressure = internal_values(latest / "p", "scalar", count)
+    speed = fields.read(latest.name,'U','vector',count)
+    pressure = fields.read(latest.name,'p','scalar',count)
     with (case / f"{project.flow.solver}.log").open(encoding="utf-8") as log:
         rows, continuity, converged = history(log, accumulate=project.flow.adaptive)
     with (case / "residuals.csv").open("w", encoding="ascii", newline="") as export:
@@ -294,7 +294,7 @@ def summarize(case: Path, project, n_cells=None, boundary=None) -> dict:
                 match = re.search(rf"(?m)^\s*{name}\s*\{{[^{{}}]*\bnFaces\s+(\d+)\s*;", data)
                 if match:
                     sizes[name] = int(match[1])
-        flux = patch_fluxes(latest / "phi", sizes)
+        flux = fields.fluxes(latest.name,names) if fields.decomposed else patch_fluxes(latest / "phi", sizes)
     except (UnicodeError, ValueError):
         flux = {}
     if set(names) <= flux.keys():

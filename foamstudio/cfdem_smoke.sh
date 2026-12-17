@@ -3,7 +3,25 @@
 set -eo pipefail
 
 mode=$1
-profile=${2:-"$HOME/OpenFOAM-CFDEM/foamlsn-cfdem6.sh"}
+profile=${2:-}
+if [[ -z $profile ]]; then
+    # Prefer the installer's managed profile; keep manual installations usable.
+    # Probe in a child shell so a broken candidate cannot contaminate the next.
+    for candidate in "$HOME/.local/share/foamlsn/cfdem-6/foamlsn-cfdem6.sh" \
+                     "$HOME/OpenFOAM-CFDEM/foamlsn-cfdem6.sh"; do
+        if [[ -r $candidate ]] && bash "${BASH_SOURCE[0]}" probe "$candidate" >/dev/null 2>&1; then
+            profile=$candidate
+            break
+        fi
+    done
+    if [[ -z $profile ]]; then
+        printf 'Nenhum perfil CFD–DEM válido foi encontrado no Ubuntu.\n' >&2
+        printf 'Verificados: %s e %s\n' \
+            "$HOME/.local/share/foamlsn/cfdem-6/foamlsn-cfdem6.sh" \
+            "$HOME/OpenFOAM-CFDEM/foamlsn-cfdem6.sh" >&2
+        exit 2
+    fi
+fi
 ranks=${3:-2}
 reconstruction=${4:-all}
 frames=${5:-10}
@@ -25,6 +43,7 @@ fi
 for program in blockMesh checkMesh decomposePar reconstructPar cfdemSolverPiso mpirun; do
     command -v "$program" || { echo "Executável indisponível: $program" >&2; exit 2; }
 done
+printf 'CFDEM_PROFILE=%s\n' "$profile"
 printf 'OpenFOAM=%s\n' "$WM_PROJECT_VERSION"
 if [[ $mode == probe ]]; then
     exit 0
@@ -63,18 +82,34 @@ case "$solver" in
     *) printf 'Solver CFD–DEM inválido: %s\n' "$solver" >&2; exit 2 ;;
 esac
 
-if [[ $particle_geometry == cylinder2d ]]; then
+if grep -Eq '^[[:space:]]*checkPeriodicCells[[:space:]]+true[[:space:]]*;' "$case_root/CFD/constant/couplingProperties"; then
+    (
+        flock -x 9
+        if [[ ! -f $CFDEM_LIB_DIR/.foamlsn-periodic-v1 ]]; then
+            if pgrep -x 'cfdemSolver(Piso|IB)' >/dev/null; then
+                echo 'Encerre as simulações CFD–DEM antes de atualizar o mapeamento periódico.' >&2
+                exit 2
+            fi
+            python3 "$driver_dir/cfdem_periodic.py" --patch "$CFDEM_SRC_DIR"
+            printf 'Compilando o mapeamento periódico por direção no CFDEM.\n'
+            wmake -j 2 libso "$CFDEM_SRC_DIR/lagrangian/cfdemParticle"
+            touch "$CFDEM_LIB_DIR/.foamlsn-periodic-v1"
+        fi
+    ) 9>"$CFDEM_LIB_DIR/.foamlsn-periodic.lock"
+fi
+
+if [[ $particle_geometry == cylinder2d ]] || grep -q 'foamlsnInsertion' "$case_root/CFD/constant/liggghtsCommands"; then
     (
         build_dir="${CFDEM_PROJECT_USER_DIR:?O perfil deve definir CFDEM_PROJECT_USER_DIR}/foamlsn-cylinder"
         source_dir="$driver_dir/assets/cfdem-cylinder"
         mkdir -p -- "$build_dir/Make"
         flock -x 9
-        for file in Cylinder2D.C CircleArea.H Make/files Make/options; do
+        for file in Cylinder2D.C CircleArea.H Insertion.C Make/files Make/options; do
             if ! cmp -s -- "$source_dir/$file" "$build_dir/$file"; then
                 cp -- "$source_dir/$file" "$build_dir/$file"
             fi
         done
-        printf 'Verificando a biblioteca de cilindros 2D no OpenFOAM 6.\n'
+        printf 'Verificando a biblioteca DEM (cilindros e inserção programada) no OpenFOAM 6.\n'
         wmake -j 2 libso "$build_dir"
         test -s "$CFDEM_LIB_DIR/libfoamlsnCylinder.so"
     ) 9>"$CFDEM_LIB_DIR/.foamlsn-cylinder.lock"
@@ -121,10 +156,17 @@ if [[ $mode != project ]]; then
 fi
 checkMesh | tee "$case_root/checkMesh.log"
 grep -q 'Mesh OK\.' "$case_root/checkMesh.log"
-decomposePar
-mpirun -np "$ranks" "$solver" -parallel
+handler=()
+if [[ $reconstruction == decomposed ]]; then
+    handler=(-fileHandler uncollated)
+fi
+decomposePar "${handler[@]}"
+mpirun -np "$ranks" "$solver" -parallel "${handler[@]}"
 # CFDEM's particle output is separate from OpenFOAM's native lagrangian format.
 case "$reconstruction" in
+    decomposed)
+        printf 'Leitura direta dos resultados processorN; sem reconstructPar.\n'
+        ;;
     latest)
         printf 'Reconstruindo somente o último tempo CFD.\n'
         reconstructPar -latestTime -noZero -noLagrangian

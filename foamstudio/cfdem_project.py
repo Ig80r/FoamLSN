@@ -12,17 +12,23 @@ from tempfile import TemporaryDirectory
 
 from .backend import Cancelled
 from .cfdem import run_profile, run_smoke
+from .cfdem_periodic import canonical_position, image_distance, nearby_images, periodic_axes
 from .cfdem_sizing import COUPLING_LABELS, coupling_regime, dem_sizing
 from .exchange import cross, mesh_triangles, normal, write_triangles
 from .geometry import foam_vector
 from .mesh import dictionary_header, latest_report, new_run
 from .project import Project, write_json
+from .gravity import dem_gravity, gravity_field
+from .flow_models import availability
+from .particle_insertion import insertion_plan, write_insertion_schedule
 from .simulation import prepare_simulation
 from .volume_view import VolumeMesh
 
 
 def validate_coupled_project(project):
     flow = project.flow
+    reason=availability(flow.model,planar=project.geometry.planar,coupled=True)
+    if reason:raise ValueError(reason)
     if not flow.transient:
         raise ValueError("Selecione Transiente no Solver para executar o CFD–DEM.")
     if flow.adaptive or flow.courant_controlled or flow.use_gpu:
@@ -37,7 +43,7 @@ def validate_coupled_project(project):
         raise ValueError("Configure a partícula na aba Física.")
 
 
-def insertion_points(mesh, planar, diameter, count, cancel, *, spanning_walls=None, cylinder=False):
+def insertion_points(mesh, planar, diameter, count, cancel, *, spanning_walls=None, cylinder=False, periodic=(False,False,False)):
     center = tuple((lo + hi) / 2 for lo, hi in zip(mesh.low, mesh.high))
     cells = [[] for _ in range(mesh.count)]
     for index, owner in enumerate(mesh.owners):
@@ -71,7 +77,7 @@ def insertion_points(mesh, planar, diameter, count, cancel, *, spanning_walls=No
     candidates.sort(key=lambda value: math.dist(value, center))
     if spanning_walls is not None:
         return specified_positions(mesh, planar, diameter, candidates, spanning_walls, cancel,
-                                   required=count, cylinder=cylinder)
+                                   required=count, cylinder=cylinder, periodic=periodic)
     selected = []
     # A sphere wholly inside its own cell cannot overlap a sphere in another cell.
     for point in candidates:
@@ -104,7 +110,7 @@ def distance_to_triangle(point, triangle):
     return min(distances)
 
 
-def specified_positions(mesh, planar, diameter, points, wall_names, cancel, *, required=None, cylinder=False):
+def specified_positions(mesh, planar, diameter, points, wall_names, cancel, *, required=None, cylinder=False, periodic=(False,False,False)):
     radius = diameter / 2
     middle_z = (mesh.low[2] + mesh.high[2]) / 2
     wall_triangles = [(triangle, tuple((min(axis) - radius, max(axis) + radius) for axis in zip(*triangle)))
@@ -112,26 +118,33 @@ def specified_positions(mesh, planar, diameter, points, wall_names, cancel, *, r
     positions, bins = [], defaultdict(list)
     bounded_axes = 2 if cylinder else 3
     shape = "cilindro" if cylinder else "esfera"
+    lengths=tuple(b-a for a,b in zip(mesh.low,mesh.high))
+    bin_counts=tuple(max(1,math.floor(length/diameter)) if active else 0 for length,active in zip(lengths,periodic))
+    bin_widths=tuple(length/count if count else diameter for length,count in zip(lengths,bin_counts))
     for index, row in enumerate(points, 1):
         if cancel.is_set():
             raise Cancelled("Operação cancelada.")
         if len(row) == 2 and not planar:
             raise ValueError(f"Informe Z na posição {index} do projeto 3D.")
         point = (*row[:2], middle_z) if cylinder or len(row) == 2 else row
-        if (not all(a + radius <= p <= b - radius for p, a, b in zip(point[:bounded_axes], mesh.low, mesh.high))
+        point=canonical_position(point,mesh.low,mesh.high,periodic)
+        if (not all((a <= p < b) if periodic[axis] else (a + radius <= p <= b - radius)
+                    for axis,(p,a,b) in enumerate(zip(point[:bounded_axes],mesh.low,mesh.high)))
                 or mesh.locate(point) is None):
             if required is not None:
                 continue
             raise ValueError(f"A partícula {index} ({shape}) não cabe no domínio de fluido na posição {point} m.")
-        if any(distance_to_triangle(point, triangle) < radius
-               for triangle, bounds in wall_triangles if all(low <= v <= high for v, (low, high) in zip(point, bounds))):
+        if any(distance_to_triangle(image, triangle) < radius
+               for image in nearby_images(point,radius,mesh.low,mesh.high,periodic)
+               for triangle, bounds in wall_triangles if all(low <= v <= high for v, (low, high) in zip(image, bounds))):
             if required is not None:
                 continue
             raise ValueError(f"A partícula {index} começa sobreposta a uma parede DEM.")
-        key = tuple(math.floor(value / diameter) for value in point)
-        if any(math.dist(point, other) < diameter
-               for neighbour in product(*(range(value - 1, value + 2) for value in key))
-               for other in bins.get(neighbour, ())):
+        key = tuple(math.floor((value-low)/width) for value,low,width in zip(point,mesh.low,bin_widths))
+        neighbours={tuple(v%count if count else v for v,count in zip(row,bin_counts))
+                    for row in product(*(range(value-1,value+2) for value in key))}
+        if any(image_distance(point,other,mesh.low,mesh.high,periodic) < diameter
+               for neighbour in neighbours for other in bins.get(neighbour, ())):
             if required is not None:
                 continue
             raise ValueError(f"A partícula {index} começa sobreposta a outra partícula.")
@@ -175,8 +188,7 @@ def prepare_coupled_project(case, mesh_case, project, tutorial, cancel):
     missing = mesh.patches.keys() - patches.keys()
     if missing:
         raise ValueError("Revise os tipos das fronteiras em Física: " + ", ".join(sorted(missing)))
-    if "cyclic" in patches.values():
-        raise ValueError("As fronteiras periódicas ainda precisam de um mapeamento próprio no DEM.")
+    periodic = periodic_axes(mesh,patches)
     diameter = project.dem.diameter_um * 1e-6
     widths = tuple(hi - lo for lo, hi in zip(mesh.low, mesh.high))
     cell_volume = minimum_cell_volume(mesh, mesh_case)
@@ -195,14 +207,31 @@ def prepare_coupled_project(case, mesh_case, project, tutorial, cancel):
         raise ValueError("Saídas DEM inválidas para esta malha: " + ", ".join(sorted(exits - ports)))
     wall_names = {name for name, role in patches.items() if role in ("wall", "slip") and mesh.patches.get(name)} | (ports - exits)
     manual_positions = project.dem.positions_for_insertion
-    positions = (specified_positions(mesh, project.geometry.planar, diameter, manual_positions, wall_names, cancel,
-                                     cylinder=cylinder)
+    generated = project.dem.insertion_pattern != "mesh" or project.dem.insertion_mode == "script"
+    positions = (() if generated else specified_positions(mesh, project.geometry.planar, diameter, manual_positions, wall_names, cancel,
+                                     cylinder=cylinder,periodic=periodic)
                  if manual_positions else insertion_points(mesh, project.geometry.planar, diameter, project.dem.particles,
-                                                           cancel, spanning_walls=wall_names if preliminary == "resolved" else None,
-                                                           cylinder=cylinder))
+                                                           cancel, spanning_walls=wall_names if preliminary == "resolved" or any(periodic) else None,
+                                                           cylinder=cylinder,periodic=periodic))
+    dem_dt = project.flow.delta_t / project.dem.substeps
+    events = insertion_plan(project.dem, mesh.low, mesh.high, project.geometry.planar, dem_dt, positions)
+    if any(step >= project.flow.iterations * project.dem.substeps for step, _, _ in events):
+        raise ValueError("Há inserções programadas após o fim da simulação. Aumente o tempo no Solver ou reduza a quantidade/taxa/intervalo.")
+    grouped = defaultdict(list)
+    for step, point, velocity in events:
+        if project.geometry.planar and velocity[2] != 0:
+            raise ValueError("A velocidade de inserção em Z deve ser zero no projeto 2D.")
+        grouped[step].append((point, velocity))
+    checked = []
+    for step, rows in grouped.items():
+        points = specified_positions(mesh, project.geometry.planar, diameter, [p for p, _ in rows], wall_names,
+                                     cancel, cylinder=cylinder, periodic=periodic)
+        checked.extend((step, point, velocity) for point, (_, velocity) in zip(points, rows))
+    events = tuple(checked)
+    positions = [point for step, point, _ in events if step == 0]
     counts = defaultdict(int)
-    if manual_positions or preliminary == "resolved":
-        for point in positions:
+    if manual_positions or generated or preliminary == "resolved":
+        for _, point, _ in events:
             counts[mesh.locate(point)] += 1
     regime, size_ratio, volume_ratio, solids, loading = coupling_regime(
         project.dem, project.flow.density, cell_volume, occupancy=max(counts.values(), default=1), thickness=thickness)
@@ -221,12 +250,17 @@ def prepare_coupled_project(case, mesh_case, project, tutorial, cancel):
     delta = Decimal(str(project.flow.delta_t))
     dem_dt = float(delta / count)
     estimate = dem_sizing(project.dem, cfd_dt=float(delta), inlet_speed=project.flow.inlet_speed,
-                          kinematic_viscosity=project.flow.viscosity, fluid_density=project.flow.density)
+                          kinematic_viscosity=project.flow.viscosity, fluid_density=project.flow.density,
+                          gravity_m_s2=math.hypot(*project.gravity_settings.vector))
     dem_input = (tutorial / "DEM/in.liggghts_run").read_text(encoding="utf-8")
+    dem_input = dem_gravity(dem_input, project.gravity_settings)
     limits = list(zip(mesh.low, mesh.high))
     if cylinder:
         z = (mesh.low[2] + mesh.high[2]) / 2
-        half_box = max(thickness / 2, 2 * diameter)
+        # Mesh topology uses a 3D stencil, including periodic STL ghosts. A thin
+        # artificial Z period creates ghosts outside its allocated stencil (3.8,
+        # region_neighbor_list_I.h:165). Keep the physical CFD slab unchanged.
+        half_box = max(thickness / 2, 2 * diameter, max(widths[:2]) if wall_names else 0)
         limits[2] = (z - half_box, z + half_box)
     bounds = " ".join(f"{value:.15g}" for pair in limits for value in pair)
     insert = tuple(f"create_atoms 1 single {foam_vector(position)[1:-1]} units box" for position in positions)
@@ -238,21 +272,35 @@ def prepare_coupled_project(case, mesh_case, project, tutorial, cancel):
     edits = {
         r"^region[ \t]+reg\b.*$": f"region reg block {bounds} units box",
         r"^create_atoms\b.*$": "\n".join((*walls, *insert)),
-        r"^set[ \t]+group[ \t]+all[ \t]+diameter\b.*$": f"set group all diameter {diameter:.15g} density {density:.15g}",
+        r"^set[ \t]+group[ \t]+all[ \t]+diameter\b.*$": (
+            f"set group all diameter {diameter:.15g} density {density:.15g}" if positions else
+            "# Particle properties will be assigned at the scheduled insertion."),
         r"^timestep\b.*$": time_commands,
         r"\bcouple_every[ \t]+\d+": f"couple_every {count}",
         r"\bprint[ \t]+\d+(?=\s+\")": f"print {count}",
         r"^neighbor[ \t]+\S+": f"neighbor {diameter:.15g}",
         r"\bbinsize[ \t]+\S+": f"binsize {max(2 * diameter, min(widths) / 4):.15g}",
     }
+    flags=tuple("p" if active or (cylinder and axis==2) else "f" for axis,active in enumerate(periodic))
+    edits[r"^boundary[ \t]+f[ \t]+f[ \t]+f[ \t]*$"] = ("dimension 2\n" if cylinder else "") + "boundary " + " ".join(flags)
     if cylinder:
-        edits[r"^boundary[ \t]+f[ \t]+f[ \t]+f\s*$"] = "dimension 2\nboundary f f p"
         edits[r"^fix[ \t]+\S+[ \t]+all[ \t]+couple/cfd/force[^\n]*$"] = (
             "fix cfd2 all couple/cfd/force\nfix foamlsnPlane all enforce2d")
     for pattern, value in edits.items():
         dem_input, matches = re.subn(pattern, lambda _: value, dem_input, flags=re.M)
         if matches != 1:
             raise ValueError(f"O tutorial CFDEM não contém o comando DEM esperado ({pattern}).")
+    # Initialize velocities only for step-zero particles; scheduled particles get
+    # their own properties and velocity when their event is executed.
+    if positions:
+        commands = []
+        for index, (_, _, velocity) in enumerate((e for e in events if e[0] == 0), 1):
+            if any(velocity):
+                commands += [f"group foamlsnInitial id {index}",
+                             "velocity foamlsnInitial set " + " ".join(f"{v:.17g}" for v in velocity) + " units box",
+                             "group foamlsnInitial delete"]
+        if commands:
+            dem_input = re.sub(r"(?m)^(set group all diameter[^\n]*)$", lambda m: m[0] + "\n" + "\n".join(commands), dem_input)
     for name, value in (("youngsModulus", project.dem.young_pa), ("poissonsRatio", project.dem.poisson)):
         dem_input = re.sub(rf"(?m)(\b{name}\s+peratomtype\s+)\S+", rf"\g<1>{value:.15g}", dem_input)
     dem_input = re.sub(r"(?m)^(variable\s+v([xyz])\s+equal\s+)v[xyz]\[1\]",
@@ -264,8 +312,13 @@ def prepare_coupled_project(case, mesh_case, project, tutorial, cancel):
     (dem / "in.liggghts_run").write_text(dem_input, encoding="utf-8", newline="\n")
 
     original = tutorial / "CFD"
-    for name in ("g", "liggghtsCommands"):
+    for name in ("liggghtsCommands",):
         shutil.copyfile(original / "constant" / name, cfd / "constant" / name)
+    (cfd / "constant/g").write_text(gravity_field(project.gravity_settings), encoding="ascii")
+    if any(step > 0 for step, _, _ in events):
+        schedule = write_insertion_schedule(dem, events, count, project.flow.iterations, diameter, density,
+                                            mesh.low, mesh.high, periodic)
+        (cfd / "constant/liggghtsCommands").write_text(dictionary_header("liggghtsCommands") + schedule, encoding="utf-8")
     coupling = (original / "constant/couplingProperties").read_text(encoding="utf-8")
     if regime == "one_way":
         coupling = re.sub(r"(?m)^(voidFractionModel\s+)\w+", r"\g<1>noVoidFraction", coupling)
@@ -294,13 +347,35 @@ def prepare_coupled_project(case, mesh_case, project, tutorial, cancel):
             control_text += '\nlibs ("libfoamlsnCylinder.so");\n'
         control.write_text(control_text, encoding="ascii")
         solution = cfd / "system/fvSolution"
-        text = solution.read_text(encoding="ascii").replace("solvers\n{", "solvers\n{\n    phiIB { $p; relTol 0; }")
+        text = solution.read_text(encoding="ascii")
+        # OpenFOAM 6 expands dictionary references in declaration order.
+        anchor = "pFinal { $p; relTol 0; }"
+        if anchor not in text:
+            raise ValueError("O campo p precisa estar configurado antes do solver phiIB.")
+        text = text.replace(anchor, anchor + "\n    phiIB { $p; relTol 0; }",1)
         solution.write_text(text, encoding="ascii")
     elif project.geometry.planar:
         coupling = re.sub(r"(?m)^(voidFractionModel\s+)\w+", r"\g<1>centre", coupling)
         if not re.search(r"(?m)^[ \t]*centreProps\b", coupling):
             coupling += "\ncentreProps { alphaMin 0.1; }\n"
     coupling = re.sub(r"(?m)^couplingInterval\s+\d+", f"couplingInterval {count}", coupling)
+    if any(periodic) and regime == "two_way" and not project.geometry.planar:
+        # Distribute marker points across MPI and periodic interfaces consistently.
+        coupling = re.sub(r"(?m)^(locateModel\s+)\w+", r"\g<1>engineIB", coupling)
+        match = re.search(r"\bdividedProps\s*\{([^{}]*)\}", coupling)
+        if match:
+            body = re.sub(r"\bprocBoundaryCorrection\s+\w+\s*;", "", match[1])
+            coupling = coupling[:match.start()] + "dividedProps { procBoundaryCorrection true; " + body + "}" + coupling[match.end():]
+        else:
+            coupling += "\ndividedProps { alphaMin 0.1; procBoundaryCorrection true; }\n"
+        coupling += "\nengineIBProps { treeSearch true; }\n"
+    if any(periodic):
+        blocked=" ".join(f"{axis} {'false' if active else 'true'};" for axis,active in zip("xyz",periodic))
+        coupling += f"\ncheckPeriodicCells true;\nwall_blockPeriodicityCheck {{ {blocked} }}\n"
+    if cylinder:
+        lengths=tuple(width if active else 0 for width,active in zip(widths,periodic))
+        coupling=coupling.replace("cylinderVoidFractionProps {", "cylinderVoidFractionProps { " +
+                                  f"periodicLengths {foam_vector(lengths)}; periodicLow {foam_vector(mesh.low)};")
     (cfd / "constant/couplingProperties").write_text(coupling, encoding="utf-8", newline="\n")
     fields = {name: original / "0" / name for name in ("voidfraction", "Us", "Ksl", "rho", "vSmoothField", "sSmoothField")}
     if regime == "resolved":
@@ -310,7 +385,7 @@ def prepare_coupled_project(case, mesh_case, project, tutorial, cancel):
         if name == "rho":
             data = re.sub(r"(?m)^internalField\s+uniform\s+[^;]+;",
                           f"internalField uniform {project.flow.density:.15g};", data)
-        boundary_types = {"empty": "empty"}
+        boundary_types = {"empty": "empty", "cyclic": "cyclic"}
         if name == "phiIB":
             boundary_types.update(inlet="fixedValue; value uniform 0", outlet="fixedValue; value uniform 0")
         conditions = "\n".join(f"    {patch} {{ type {boundary_types.get(role, 'zeroGradient')}; }}"
@@ -322,22 +397,33 @@ def prepare_coupled_project(case, mesh_case, project, tutorial, cancel):
     (cfd / "system/decomposeParDict").write_text(dictionary_header("decomposeParDict") +
         f"numberOfSubdomains {project.flow.cores};\nmethod simple;\nsimpleCoeffs {{ n {foam_vector(axes)}; delta 0.001; }}\n",
         encoding="ascii", newline="\n")
+    if any(step > 0 for step, _, _ in events):
+        control = cfd / "system/controlDict"
+        data = control.read_text(encoding="utf-8")
+        if '"libfoamlsnCylinder.so"' not in data:
+            control.write_text(data + '\nlibs ("libfoamlsnCylinder.so");\n', encoding="utf-8")
     project.save(case / "input.json")
     write_json(case / "cfdem-input.json", {
         "cells": mesh.count, "particles": project.dem.particles, "ranks": project.flow.cores,
+        "gravity_enabled": project.gravity_settings.enabled, "gravity_m_s2": project.gravity_settings.vector,
         "exchanges": project.flow.iterations, "dem_steps": project.flow.iterations * count,
-        "end_time_s": str(delta * project.flow.iterations), "initial_position_m": positions[0],
+        "end_time_s": str(delta * project.flow.iterations), "initial_position_m": events[0][1],
         "initial_positions_m": positions, "dem_exit_patches": sorted(exits), "planar": project.geometry.planar,
+        "insertion_events": events, "insertion_mode": project.dem.insertion_mode,
+        "insertion_pattern": project.dem.insertion_pattern,
         "dem_dt_s": dem_dt, "diameter_m": diameter, "velocity_statistic": "center_of_mass",
         "reconstruction_mode": project.flow.reconstruction,
         "reconstruction_frames_requested": project.flow.reconstruction_frames,
         "coupling_mode": regime, "solver": solver, "cell_size_ratio": size_ratio, "cell_volume_ratio": volume_ratio,
         "particle_geometry": "cylinder2d" if cylinder else "sphere",
+        "periodic_axes": periodic, "dem_boundary_flags": flags,
+        "periodic_bounds_m": (mesh.low,mesh.high),
+        "periodic_lengths_m": tuple(width if active else 0 for width,active in zip(widths,periodic)),
         "initial_local_solids_fraction_estimate": solids, "initial_mass_loading_estimate": loading,
     })
 
 
-def run_coupled_project(project_path, project, backend, profile, emit, cancel):
+def run_coupled_project(project_path, project, backend, profile, emit, cancel, *, stop=None):
     validate_coupled_project(project)
     report = latest_report(project_path, project, backend.version)
     if not report or not report[1]["status"].startswith("Aprovada"):
@@ -346,7 +432,8 @@ def run_coupled_project(project_path, project, backend, profile, emit, cancel):
     flow = project.flow
     estimate = dem_sizing(project.dem, cfd_dt=flow.delta_t, inlet_speed=flow.inlet_speed,
                           kinematic_viscosity=flow.viscosity, fluid_density=flow.density,
-                          min_cell_volume=report[1].get("metrics", {}).get("Volume mínimo (m³)"))
+                          min_cell_volume=report[1].get("metrics", {}).get("Volume mínimo (m³)"),
+                          gravity_m_s2=math.hypot(*project.gravity_settings.vector))
     case = new_run(mesh / "cfdem")
     try:
         with TemporaryDirectory(prefix=".cfdem-", dir=case.parent) as folder:
@@ -374,7 +461,7 @@ def run_coupled_project(project_path, project, backend, profile, emit, cancel):
     else:
         emit(f"Passo DEM: {flow.delta_t / project.dem.substeps:.4g} s; referência inicial: {estimate.step_limit:.4g} s.\n"
              f"Troca CFD–DEM: {flow.delta_t:.4g} s; referência inicial: {estimate.exchange_limit:.4g} s.\n")
-    return case, run_smoke(backend, profile, case, None, emit, cancel, prepared_mesh=True)
+    return case, run_smoke(backend, profile, case, None, emit, cancel, prepared_mesh=True, stop=stop)
 
 
 def latest_coupled_result(mesh, project):

@@ -32,7 +32,8 @@ class AssemblyEditor(GeometryUndo):
         frame.pack(fill="both", expand=True)
         sidebar = ttk.Frame(frame, padding=(0, 0, 14, 0))
         sidebar.pack(side="left", fill="y")
-        self.groups = ttk.Notebook(sidebar)
+        from .ui_sections import SectionTabs
+        self.groups = SectionTabs(sidebar)
         self.groups.pack(fill="x")
         self.trees = {}
         for role, title in (("fluid", "Domínio"), ("obstacle", "Obstáculos")):
