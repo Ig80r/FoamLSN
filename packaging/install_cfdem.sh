@@ -34,7 +34,7 @@ if existing=$(find_profile); then
 fi
 
 if ! command -v apt-get >/dev/null; then
-    echo 'A instalação automática do CFD–DEM requer Ubuntu no WSL.' >&2
+    echo 'A instalação automática do CFD–DEM requer Ubuntu (nativo ou WSL).' >&2
     exit 2
 fi
 if (( EUID == 0 )); then

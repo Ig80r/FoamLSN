@@ -1,5 +1,14 @@
 # Histórico de mudanças
 
+## Instaladores Linux 0.22.4 - 2026-12-17
+
+- Adiciona instaladores `.deb` e `.run` para Linux x86_64, testados no Ubuntu 24.04.
+- Inclui atalhos no menu, comandos de terminal e bibliotecas nativas de renderização já compiladas.
+- Mantém projetos e preferências fora da instalação; permite escolher a pasta por `--workspace` ou `FOAMLSN_WORKSPACE`.
+- Preserva dados do usuário ao atualizar e desinstalar; verifica a integridade do conteúdo do `.run`.
+- Disponibiliza assistentes opcionais para OpenFOAM v2606 e o perfil CFDEM Foundation 6.
+- Publica checksums SHA-256 e registra o commit de origem nos pacotes.
+
 ## Leitura MPI direta e ajustes de Física - 2026-12-16
 
 - Adiciona Resultados MPI → Sem juntar: o solver preserva processorN e não executa reconstructPar.

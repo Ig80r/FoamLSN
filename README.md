@@ -31,6 +31,66 @@ Interface desktop para preparar, simular e analisar casos CFD com OpenFOAM.
 Versão atual do código: **0.22.4**. Veja o [histórico de mudanças](CHANGELOG.md).
 O projeto foi importado da versão 0.20.7, distribuída como FoamStudio.
 
+## Instalação no Linux
+
+Baixe os instaladores em [Releases](https://github.com/Ig80r/FoamLSN/releases/tag/v0.22.4).
+Os pacotes são para **Linux x86_64**, com **glibc 2.39+**, **Python 3.12+** e
+**Tkinter**. Foram testados no Ubuntu 24.04. O programa funciona nativamente,
+sem WSL; abrir a interface requer uma sessão gráfica.
+
+No Ubuntu/Debian compatível, instale o pacote `.deb` pelo terminal na pasta do download:
+
+```sh
+sudo apt install ./FoamLSN-0.22.4-Linux-amd64.deb
+foamlsn
+```
+
+O apt instala as dependências Python/Tkinter. O aplicativo aparece no menu como
+**FoamLSN** e fica em `/opt/foamlsn`. Para remover: `sudo apt remove foamlsn`.
+
+Como alternativa, o instalador `.run` instala somente para o usuário atual:
+
+```sh
+sh FoamLSN-0.22.4-Linux-x86_64.run --install-deps
+~/.local/bin/foamlsn
+```
+
+Execute o `.run` sem sudo. `--install-deps` usa sudo apenas para instalar as
+dependências pelo apt; omita a opção se Python/Tkinter já estiverem disponíveis.
+O destino padrão é `~/.local/share/foamlsn/app`, com atalhos no menu e comandos
+em `~/.local/bin`. Use `--help` para personalizar os diretórios. Para atualizar,
+execute o novo `.run`; para remover, execute `~/.local/bin/foamlsn-uninstall`.
+
+Os projetos e preferências ficam em `${XDG_DATA_HOME:-~/.local/share}/foamlsn/workspace`,
+fora do programa. A atualização e a desinstalação preservam esses dados. Para usar
+outra pasta, execute `foamlsn --workspace /caminho/projetos` ou defina
+`FOAMLSN_WORKSPACE`. Um interpretador alternativo pode ser escolhido com `FOAMLSN_PYTHON`.
+
+Os instaladores incluem os renderizadores nativos de CPU já compilados.
+**OpenFOAM e CFDEM são instalados separadamente**: use os ambientes existentes
+ou os assistentes opcionais `foamlsn-install-openfoam` (v2606) e
+`foamlsn-install-cfdem` (Foundation 6 + LIGGGHTS/CFDEM). Esses assistentes baixam
+dependências e podem solicitar sudo; o CFDEM também precisa ser compilado.
+No `.run`, `--with-openfoam` e `--with-cfdem` acionam os mesmos assistentes.
+
+Para conferir os downloads, mantenha os três arquivos na mesma pasta e execute:
+
+```sh
+sha256sum -c FoamLSN-0.22.4-Linux-SHA256SUMS.txt
+```
+
+### Gerar os instaladores
+
+Em Ubuntu 24.04 x86_64, com Python 3.12+, gcc e dpkg-deb (`build-essential` e
+`dpkg-dev`), execute na raiz do clone:
+
+```sh
+python3 packaging/build_linux.py dist/linux --source-commit "$(git rev-parse HEAD)"
+```
+
+O comando gera `.deb`, `.run` e SHA-256, compila as bibliotecas nativas e registra
+o commit em `BUILDINFO.json`. Escolha uma pasta de saída sem instaladores anteriores.
+
 
 ## Logo, rotação e intercâmbio de geometria
 

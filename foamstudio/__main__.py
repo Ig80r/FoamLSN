@@ -28,6 +28,9 @@ def main():
     parser = argparse.ArgumentParser(prog="foamstudio")
     parser.add_argument("--version", action="version", version=f"FoamLSN {__version__}")
     parser.add_argument("--smoke-test", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument('--workspace',type=Path,
+                        default=os.environ.get('FOAMLSN_WORKSPACE') or installed.get('workspace'),
+                        help='Pasta dos projetos e preferências do usuário.')
     parser.add_argument("--distro", default=installed.get("distro", ""), help="Distribuição WSL.")
     parser.add_argument("--bashrc", default=installed.get("bashrc", DEFAULT_FOAM_RC),
                         help="Arquivo de ambiente no Linux. Padrão: automático.")
@@ -105,7 +108,7 @@ def main():
             return 0 if result["converged"] or result["transient"] else 2
         from .ui import launch
 
-        workspace = Path(installed["workspace"]) if "workspace" in installed else None
+        workspace = args.workspace.expanduser() if args.workspace else None
         return launch(backend, workspace=workspace, smoke_test=args.smoke_test,
                       cfdem_profile=installed.get("cfdem_profile", ""))
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
