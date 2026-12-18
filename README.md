@@ -38,6 +38,18 @@ Os pacotes são para **Linux x86_64**, com **glibc 2.39+**, **Python 3.12+** e
 **Tkinter**. Foram testados no Ubuntu 24.04. O programa funciona nativamente,
 sem WSL; abrir a interface requer uma sessão gráfica.
 
+### Instalação completa no Ubuntu 24.04 x86_64
+
+Baixe [FoamLSN-0.22.6-Linux-Completo.sh](https://github.com/Ig80r/FoamLSN/releases/download/v0.22.6/FoamLSN-0.22.6-Linux-Completo.sh) e execute na pasta do download, como usuário normal, com internet e acesso a sudo.
+
+```bash
+bash FoamLSN-0.22.6-Linux-Completo.sh
+```
+
+O script instala o FoamLSN se ausente, as dependências, o Gmsh e o OpenFOAM v2606 para CFD. Para CFD–DEM, compila os componentes necessários do OpenFOAM Foundation 6, LIGGGHTS e CFDEM em um perfil separado. Reutiliza instalações compatíveis. A compilação pode levar horas. Use `--check` para verificar sem instalar. O log da compilação fica em `~/.local/share/foamlsn/cfdem-6/install.log`.
+
+### Instalação somente do aplicativo
+
 No Ubuntu/Debian compatível, instale o pacote `.deb` pelo terminal na pasta do download:
 
 ```sh
