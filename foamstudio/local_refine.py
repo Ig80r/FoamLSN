@@ -3,6 +3,7 @@
 import math
 from itertools import pairwise
 
+from .planar import BoxGrid
 from .surfaces import section
 
 
@@ -36,17 +37,26 @@ def segment_distance(a, b, box):
 
 def cells_near_walls(project, rectangles, cancel=None):
     band = project.mesh.refine_band
+    solids = project.meshing_solids
+    if not rectangles or not solids:
+        return []
     walls = []
-    for solid in project.meshing_solids:
+    wall_bounds = []
+    for solid in solids:
         low, high = solid.bounds(project.geometry)
         polygon = section(solid, count=96) if solid.kind != "circle" else ()
-        walls.append((solid, (*low[:2], *high[:2]), tuple(pairwise(polygon + polygon[:1]))))
+        box2d = (*low[:2], *high[:2])
+        walls.append((solid, box2d, tuple(pairwise(polygon + polygon[:1]))))
+        wall_bounds.append(box2d)
+    grid = BoxGrid(wall_bounds, padding=band) if len(walls) > 4 else None
     selected = []
     for index, (a, b, c, d) in enumerate(rectangles):
         if cancel and cancel.is_set():
             break
         box = (a, b, c, d)
-        for solid, (x0, y0, x1, y1), edges in walls:
+        candidates = grid.query_box(a, b, c, d) if grid is not None else range(len(walls))
+        for w_idx in candidates:
+            solid, (x0, y0, x1, y1), edges = walls[w_idx]
             if c < x0 - band or a > x1 + band or d < y0 - band or b > y1 + band:
                 continue
             if solid.kind == "circle":

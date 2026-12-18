@@ -41,6 +41,60 @@ class RendererSelectionTests(unittest.TestCase):
         view.glEnableClientState.assert_not_called()
         view.glDrawArrays.assert_not_called()
 
+    def test_compile_reuses_pick_list_when_only_colors_change(self):
+        view = OpenGLView.__new__(OpenGLView)
+        view.scene_key = None
+        view.normal_list, view.pick_list = 0, 0
+        next_tag = iter((11, 12, 13))
+        view.glGenLists = Mock(side_effect=lambda _: next(next_tag))
+        view.glDeleteLists = Mock()
+        view.glNewList = Mock()
+        view.glEndList = Mock()
+        view.glEnableClientState = Mock()
+        view.glDisableClientState = Mock()
+        view.glVertexPointer = Mock()
+        view.glNormalPointer = Mock()
+        view.glColorPointer = Mock()
+        view.glDrawArrays = Mock()
+        surface = Surface(((0, 0, 0), (1, 0, 0), (0, 1, 0)), ((0, 1, 2),), (0,))
+
+        view._compile(surface, b"\xff\x00\x00")
+        self.assertEqual((view.normal_list, view.pick_list), (11, 12))
+
+        view._compile(surface, b"\x00\xff\x00")
+        self.assertEqual((view.normal_list, view.pick_list), (13, 12))
+        view.glDeleteLists.assert_called_once_with(11, 1)
+
+    def test_world_lines_reuses_display_list_across_identical_tuples(self):
+        view = OpenGLView.__new__(OpenGLView)
+        view.line_cache = {}
+        view.line_id_cache = {}
+        view._color = Mock()
+        view.glEnable = Mock()
+        view.glDisable = Mock()
+        view.glDepthMask = Mock()
+        view.glLineWidth = Mock()
+        view.glGenLists = Mock(return_value=21)
+        view.glDeleteLists = Mock()
+        view.glEnableClientState = Mock()
+        view.glDisableClientState = Mock()
+        view.glVertexPointer = Mock()
+        view.glNewList = Mock()
+        view.glEndList = Mock()
+        view.glDrawArrays = Mock()
+        view.glCallList = Mock()
+
+        first_paths = (((0.0, 0.0, 0.0), (1.0, 0.0, 0.0)),)
+        second_paths = tuple(list(first_paths))
+        self.assertIsNot(first_paths, second_paths)
+
+        view.world_lines([(first_paths, "#ffffff", 1)])
+        view.world_lines([(second_paths, "#ffffff", 1)])
+
+        view.glGenLists.assert_called_once_with(1)
+        view.glDeleteLists.assert_not_called()
+        self.assertEqual(view.glCallList.call_args_list, [call(21), call(21)])
+
 
 class GPUViewTests(unittest.TestCase):
     def setUp(self):

@@ -6,6 +6,7 @@ import tkinter as tk
 from pathlib import Path, PurePosixPath
 from tkinter import filedialog, messagebox, ttk
 
+from .loading import read_data
 from .analysis_views import FieldViewer
 from .cfdem import dem_samples, paraview_case, particle_positions, run_profile, run_settling
 from .cfdem_case import CoupledBox
@@ -138,7 +139,7 @@ class CfdemPanel(ttk.Frame):
         if not filename:
             return
         try:
-            project = Project.load(Path(filename))
+            project = read_data(self, "Carregando projeto CFD–DEM", Project.load, Path(filename))
             if project.solids or project.profile or project.parts or project.external is not None:
                 raise ValueError("Selecione um projeto CFD com domínio retangular simples, sem obstáculos.")
         except (OSError, ValueError) as error:
@@ -271,7 +272,7 @@ class CfdemPanel(ttk.Frame):
         if len(rows) != info["dem_samples"] or not rows or not math.isclose(rows[-1][0], end, abs_tol=1e-8):
             raise ValueError("As amostras DEM não correspondem ao instante final do resultado.")
         cfd = case / "CFD"
-        positions = particle_positions(cfd, CaseFields(cfd).times)
+        positions = read_data(self, "Carregando partículas", lambda path: particle_positions(path, CaseFields(path).times), cfd)
         self.case = case
         self.folder.configure(state="normal")
         self.paraview.configure(state="normal")

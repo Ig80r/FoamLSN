@@ -28,12 +28,12 @@ campos CFD e a velocidade da partícula estiverem disponíveis no tempo final.
 
 Interface desktop para preparar, simular e analisar casos CFD com OpenFOAM.
 
-Versão atual do código: **0.22.5**. Veja o [histórico de mudanças](CHANGELOG.md).
+Versão atual do código: **0.22.6**. Veja o [histórico de mudanças](CHANGELOG.md).
 O projeto foi importado da versão 0.20.7, distribuída como FoamStudio.
 
 ## Instalação no Linux
 
-Baixe os instaladores em [Releases](https://github.com/Ig80r/FoamLSN/releases/tag/v0.22.5).
+Baixe os instaladores em [Releases](https://github.com/Ig80r/FoamLSN/releases/tag/v0.22.6).
 Os pacotes são para **Linux x86_64**, com **glibc 2.39+**, **Python 3.12+** e
 **Tkinter**. Foram testados no Ubuntu 24.04. O programa funciona nativamente,
 sem WSL; abrir a interface requer uma sessão gráfica.
@@ -41,7 +41,7 @@ sem WSL; abrir a interface requer uma sessão gráfica.
 No Ubuntu/Debian compatível, instale o pacote `.deb` pelo terminal na pasta do download:
 
 ```sh
-sudo apt install ./FoamLSN-0.22.5-Linux-amd64.deb
+sudo apt install ./FoamLSN-0.22.6-Linux-amd64.deb
 foamlsn
 ```
 
@@ -51,7 +51,7 @@ O apt instala as dependências Python/Tkinter. O aplicativo aparece no menu como
 Como alternativa, o instalador `.run` instala somente para o usuário atual:
 
 ```sh
-sh FoamLSN-0.22.5-Linux-x86_64.run --install-deps
+sh FoamLSN-0.22.6-Linux-x86_64.run --install-deps
 ~/.local/bin/foamlsn
 ```
 
@@ -76,7 +76,7 @@ No `.run`, `--with-openfoam` e `--with-cfdem` acionam os mesmos assistentes.
 Para conferir os downloads, mantenha os três arquivos na mesma pasta e execute:
 
 ```sh
-sha256sum -c FoamLSN-0.22.5-Linux-SHA256SUMS.txt
+sha256sum -c FoamLSN-0.22.6-Linux-SHA256SUMS.txt
 ```
 
 ### Gerar os instaladores
@@ -314,7 +314,7 @@ Ajuste os caminhos de `git add` aos arquivos que editou. Abra o programa a parti
 
 ### Instalador para Windows
 
-Abra **FoamLSN-0.22.5-Setup-Windows-x64.exe** e selecione a distribuição WSL que já usa. Para atualizar, selecione a pasta da instalação existente. Mantenha `auto` no campo **OpenFOAM (arquivo bashrc)** para detectar o ambiente de CFD. Para uma instalação personalizada, informe o caminho Linux até o `etc/bashrc`.
+Abra **FoamLSN-0.22.6-Setup-Windows-x64.exe** e selecione a distribuição WSL que já usa. Para atualizar, selecione a pasta da instalação existente. Mantenha `auto` no campo **OpenFOAM (arquivo bashrc)** para detectar o ambiente de CFD. Para uma instalação personalizada, informe o caminho Linux até o `etc/bashrc`.
 
 Deixe **Instalar OpenFOAM e CFD–DEM** selecionado. O instalador reutiliza a distribuição e o perfil CFD–DEM existente, quando encontrados. Em uma instalação nova, ele baixa e compila OpenFOAM Foundation 6, CFDEMcoupling e LIGGGHTS em `~/.local/share/foamlsn/cfdem-6` e registra o perfil no aplicativo. A compilação exige internet e pode demorar. O terminal do Ubuntu pode solicitar a senha do `sudo`. O log da compilação fica em `~/.local/share/foamlsn/cfdem-6/install.log`. A desinstalação pelo Windows preserva os projetos e o WSL.
 

@@ -1,10 +1,12 @@
 """Periodic images of editable obstacles; the project stores each obstacle once."""
 import math
+import threading
+from collections import OrderedDict
 from dataclasses import replace
 from functools import lru_cache
 from itertools import product
 
-from .planar import area, boolean, edges, inside, intersections, overlay
+from .planar import BoxGrid, area, boolean, edges, inside, intersections, overlay
 from .surfaces import section
 from .geometry import PLANAR_KINDS
 
@@ -29,7 +31,7 @@ def contacts(path,contour,tolerance):
     return any(intersections(a,b,c,d,tolerance) for a,b in nearby for c,d in edges(path))
 
 
-@lru_cache(maxsize=512)
+@lru_cache(maxsize=2048)
 def periodic_outline(solid,contour,count=128,cut_lines=()):
     """Place curve samples at the cuts, avoiding arbitrarily tiny last edges."""
     if solid.kind not in ('circle','ellipse'):return section(solid,count)
@@ -62,8 +64,9 @@ def canonical_solid(project, solid):
         return solid
     limits=(project.geometry.length,project.geometry.height,project.geometry.depth)
     values=(solid.x,solid.y,solid.z)
-    return replace(solid,**{name:value % length for name,value,length,active
-                           in zip('xyz',values,limits,box_axes(project)) if active})
+    changes = {name: value % length for name, value, length, active
+               in zip('xyz', values, limits, box_axes(project)) if active and not 0 <= value < length}
+    return replace(solid, **changes) if changes else solid
 
 
 def validate_solid(project, solid):
@@ -111,7 +114,7 @@ def solid_images(project, solid):
         limits=(box.length,box.height,box.depth)
         shifts=[tuple(i*length for i in range(math.ceil(-hi/length),math.floor((length-lo)/length)+1))
                 if active else (0.,) for lo,hi,length,active in zip(low,high,limits,box_axes(project))]
-        return tuple(replace(solid,x=solid.x+dx,y=solid.y+dy,z=solid.z+dz)
+        return tuple(solid if not (dx or dy or dz) else replace(solid,x=solid.x+dx,y=solid.y+dy,z=solid.z+dz)
                      for dx,dy,dz in sorted(product(*shifts),key=lambda p:sum(v*v for v in p))
                      if all(hi+d>0 and lo+d<length for lo,hi,d,length in zip(low,high,(dx,dy,dz),limits)))
     vectors=[shift for _,_,shift in project.periodic_translations()]
@@ -187,7 +190,7 @@ def planar_pieces(project, image):
     return _planar_pieces(image,contour,project.profile is None,periodic_edges(project))
 
 
-@lru_cache(maxsize=512)
+@lru_cache(maxsize=2048)
 def _planar_pieces(image, contour, rectangular,cut_lines):
     path=periodic_outline(image,contour,cut_lines=cut_lines)
     if rectangular and image.kind!='polygon':
@@ -198,23 +201,107 @@ def _planar_pieces(image, contour, rectangular,cut_lines):
     return tuple(boolean(path,contour,'intersection'))
 
 
+_FLUID_LOOPS_CACHE = OrderedDict()
+_FLUID_LOOPS_LOCK = threading.RLock()
+
+
 def fluid_loops(project):
     """Clipped fluid loops with original boundary identities on every segment."""
-    if project.profile:
-        contour,sources=project.profile.samples
-        outer_names=tuple(f'face_{i+1}' for i in sources)
+    key = (
+        project.geometry,
+        project.solids,
+        project.boundaries,
+        project.profile,
+        project.patch_pairs,
+        project.external is not None,
+    )
+    with _FLUID_LOOPS_LOCK:
+        cached = _FLUID_LOOPS_CACHE.get(key)
+        if cached is not None:
+            _FLUID_LOOPS_CACHE.move_to_end(key)
+            return cached
+    result = _compute_fluid_loops(project)
+    with _FLUID_LOOPS_LOCK:
+        _FLUID_LOOPS_CACHE[key] = result
+        if len(_FLUID_LOOPS_CACHE) > 64:
+            _FLUID_LOOPS_CACHE.popitem(last=False)
+    return result
+
+
+def _compute_fluid_loops(project):
+    rectangular = project.profile is None
+    if not rectangular:
+        contour, sources = project.profile.samples
+        outer_names = tuple(f"face_{i + 1}" for i in sources)
     else:
-        x,y=project.geometry.length,project.geometry.height
-        contour=((0,0),(x,0),(x,y),(0,y));outer_names=('lower','outlet','upper','inlet')
-    contours=[contour];names=[outer_names]
-    for index,image in image_rows(project):
-        path=periodic_outline(image,contour,cut_lines=periodic_edges(project))
-        groups=image.groups(index+1)
-        names.append(groups if len(groups)>1 else groups*len(path))
-        contours.append(path)
-    bounds=[(min(x),min(y),max(x),max(y)) for x,y in (zip(*p) for p in contours[1:])]
+        x, y = project.geometry.length, project.geometry.height
+        contour = ((0, 0), (x, 0), (x, y), (0, y))
+        outer_names = ("lower", "outlet", "upper", "inlet")
+    cut_lines = periodic_edges(project)
+    obs_paths, obs_names = [], []
+    images = image_rows(project)
+    for index, image in images:
+        path = periodic_outline(image, contour, cut_lines=cut_lines)
+        groups = image.groups(index + 1)
+        obs_names.append(groups if len(groups) > 1 else groups * len(path))
+        obs_paths.append(path)
+    if not obs_paths:
+        return ((contour, outer_names),)
+    tolerance = max(
+        max(math.dist(contour[0], p) for p in c)
+        for c in (contour, *obs_paths)
+    ) * 1e-9
+    obs_bounds = [(min(xs), min(ys), max(xs), max(ys)) for xs, ys in (zip(*p) for p in obs_paths)]
+    grid = BoxGrid(obs_bounds, padding=tolerance)
+    isolated_loops = []
+    overlay_contours = [contour]
+    overlay_names = [outer_names]
+    overlay_bounds = []
+    def separated_circles(i, j):
+        # Bounding squares can touch even in a bed of disjoint circular grains.
+        a, b = images[i][1], images[j][1]
+        return (a.kind == b.kind == "circle" and
+                math.hypot(a.x-b.x, a.y-b.y) > a.a + b.a + 10*tolerance)
+
+    for k, (path, gnames, box) in enumerate(zip(obs_paths, obs_names, obs_bounds)):
+        ax0, ay0, ax1, ay1 = box
+        overlaps_other = any(
+            j != k and ax1 >= obs_bounds[j][0] - tolerance and obs_bounds[j][2] >= ax0 - tolerance
+            and ay1 >= obs_bounds[j][1] - tolerance and obs_bounds[j][3] >= ay0 - tolerance
+            and not separated_circles(k, j)
+            for j in grid.query_box(ax0, ay0, ax1, ay1)
+        )
+        if not overlaps_other:
+            if rectangular:
+                strictly_inside = ax0 > tolerance and ay0 > tolerance and ax1 < x - tolerance and ay1 < y - tolerance
+            else:
+                strictly_inside = inside(path[0], contour) and not contacts(path, contour, tolerance)
+        else:
+            strictly_inside = False
+        if strictly_inside:
+            if area(path) > 0:
+                isolated_loops.append(((path[0], *path[:0:-1]), gnames[::-1]))
+            else:
+                isolated_loops.append((path, gnames))
+        else:
+            overlay_contours.append(path)
+            overlay_names.append(gnames)
+            overlay_bounds.append(box)
+    if len(overlay_contours) == 1:
+        return ((contour, outer_names), *isolated_loops)
+    overlay_grid = BoxGrid(overlay_bounds, padding=0.0)
+
     def filled(p):
-        return inside(p,contour) and not any(a<=p[0]<=c and b<=p[1]<=d and inside(p,path)
-                for path,(a,b,c,d) in zip(contours[1:],bounds))
-    return tuple((loop,tuple(names[side][edge] for side,edge in mapping))
-                 for loop,mapping in overlay(contours,filled))
+        if not inside(p, contour):
+            return False
+        px, py = p
+        for idx in overlay_grid.query_point(px, py):
+            a, b, c, d = overlay_bounds[idx]
+            if a <= px <= c and b <= py <= d and inside(p, overlay_contours[idx + 1]):
+                return False
+        return True
+
+    result = [(loop, tuple(overlay_names[side][edge] for side, edge in mapping))
+              for loop, mapping in overlay(overlay_contours, filled)]
+    result.extend(isolated_loops)
+    return tuple(result)

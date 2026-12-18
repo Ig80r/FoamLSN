@@ -1,8 +1,9 @@
 """Pick boundary patches directly on the projected model."""
 
 import math
-from itertools import pairwise
+from itertools import groupby, pairwise
 
+from .loading import read_data
 from .geometry import FACE_LABELS, FACE_NAMES, ROLE_LABELS
 from .periodic_geometry import crosses_periodic, fluid_loops
 from .paths import sample_segment
@@ -18,7 +19,11 @@ def planar_boundaries(project):
     if crosses_periodic(project):
         specs={name:role for name,role,_ in project.boundary_specs()}
         for path,names in fluid_loops(project):
-            for a,b,name in zip(path,(*path[1:],path[0]),names):
+            # Keep patch identity, but submit contiguous edges as one polyline.
+            for name, indices in groupby(range(len(names)), names.__getitem__):
+                start = next(indices)
+                end = start + 1 + sum(1 for _ in indices)
+                line = path[start:end] + (path[end % len(path)],)
                 if name.startswith('solid_'):
                     bits=name.split('_');index=int(bits[1])-1;face=int(bits[3])-1 if len(bits)>2 else 0
                     key=('solid',index,face);caption=project.solids[index].name
@@ -26,7 +31,7 @@ def planar_boundaries(project):
                     key=('profile',int(name[5:])-1);caption='Domínio · '+name
                 else:
                     index=FACE_NAMES.index(name);key=('box',index);caption=FACE_LABELS[index]
-                yield key,caption,specs[name],(a,b)
+                yield key,caption,specs.get(name, "wall"),line
         return
     if project.profile:
         profile = project.profile
@@ -92,11 +97,29 @@ class BoundaryView(Viewport):
         if not self.project_point:
             return
         if self.project.geometry.planar:
-            for key, name, role, line in planar_boundaries(self.project):
-                path = tuple(self.project_point((*point, 0)) for point in line)
+            signature = (self.project.geometry, self.project.solids, self.project.boundaries,
+                         self.project.profile, self.project.patch_pairs, self.project.external is not None,
+                         self.project.mesh.method)
+            if signature != getattr(self, "_patch_signature", None):
+                self._patches = read_data(self, "Preparando fronteiras", lambda project: tuple(planar_boundaries(project)), self.project)
+                self._patch_signature = signature
+            for key, name, role, line in self._patches:
+                if key[0] == "solid" and len(line) > 32:
+                    solid = self.project.solids[key[1]]
+                    if solid.kind in ("circle", "ellipse"):
+                        radius = max(solid.a, solid.b if solid.kind == "ellipse" else solid.a)*self.detail_unit
+                        if radius < 32:
+                            # Keep endpoints of every clipped arc, including the seam.
+                            stride = max(1, (len(line)-1)//(16 if radius < 12 else 32))
+                            line = line[:-1:stride] + line[-1:]
+                path = tuple(map(self.project_point, line))
                 self.targets.append((key, name, role, path))
-                self.create_line(*(v for p in path for v in p), fill=COLORS[role],
-                                 width=5 if key == self.selected else 3)
+                width = 5 if key == self.selected else 3
+                if self._active_gpu:
+                    if not self._cached_world:
+                        self.world_paths.setdefault((COLORS[role], width), []).append(tuple((*p, 0) for p in line))
+                else:
+                    self.create_line(*path, fill=COLORS[role], width=width)
         else:
             self._draw_faces()
         self.tag_raise("hud")

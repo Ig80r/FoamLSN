@@ -5,14 +5,20 @@ import tkinter as tk
 from bisect import bisect_right
 from tkinter import ttk
 
+from .loading import read_data
 from .field_data import FittedMesh, Grid, PlanarMesh, field_data, field_times
 from .case_fields import CaseFields
+from .glyph_sampling import planar_samples, spatial_samples, glyph_values, vertex_colors, VOLUME, AREA, BOUNDS
+from .result_style import (DEFAULT_COLORMAP, PRESSURE, Style, arrows, default_vector_style,
+                           legend, mapped_fields, palette_index, settings)
+from .result_png import export_png
 from .navigation import Camera, wheel_steps
 from .project import BODY_FITTED_ADAPTIVE_METHODS, Project
 from .raster import PlanarRaster
 from .gpu_view import try_gpu
 from .planar_view import field_surface
 from .solution_results import FIELD_ORDER, internal_values
+from .stream_periodic import cyclic_planes
 from .streamlines import cell_locator, grid_seeds, trace, velocity_sampler, visible_runs
 from .volume_view import VolumeMesh, VolumeView, draw_particle
 
@@ -37,6 +43,8 @@ COLORMAPS = {
     "Azul–verde": ((21, 26, 67), (39, 71, 135), (27, 130, 154), (63, 181, 134), (233, 222, 93)),
     "Quente–frio": ((31, 72, 138), (101, 155, 214), (238, 239, 232), (225, 125, 96), (138, 28, 41)),
     "Espectral": ((51, 24, 70), (37, 90, 225), (37, 219, 151), (248, 223, 48), (205, 45, 22)),
+    "Azul–âmbar": ((9,8,79),(26,43,114),(48,88,157),(78,151,189),(147,197,189),
+                   (195,190,135),(215,157,72),(219,106,37),(181,57,22)),
     "Cinza": ((18, 18, 18), (244, 244, 244)),
 }
 QUANTITIES = {
@@ -202,6 +210,8 @@ class FieldViewer(ttk.Frame):
         self.stream_key = None
         self.stream_paths = ()
         self.stream_error = ""
+        self.periodic_planes = ()
+        self.wrap_streams = True
         self.stream_options = ("grade", "both", 35, 0., True, False)
         self.seed_positions = ()
         self.seed_pick = 0
@@ -236,7 +246,7 @@ class FieldViewer(ttk.Frame):
         self.layers.pack(side="left", padx=(0, 10))
         appearance = ttk.Frame(self, padding=(0, 0, 0, 8))
         appearance.pack(fill="x")
-        self.colormap = tk.StringVar(value=next(iter(COLORMAPS)))
+        self.colormap = tk.StringVar(value=DEFAULT_COLORMAP)
         ttk.Label(appearance, text="Colormap").pack(side="left", padx=(0, 5))
         palette = ttk.Combobox(appearance, textvariable=self.colormap, values=list(COLORMAPS),
                                state="readonly", width=15)
@@ -249,6 +259,17 @@ class FieldViewer(ttk.Frame):
         self.stream_settings = ttk.Button(appearance, text="Traçado…", command=self._edit_streamlines)
         self.stream_settings.pack(side="left", padx=(5, 0))
         ttk.Button(appearance, text="Enquadrar", command=self.fit).pack(side="left", padx=(10, 0))
+        self.style_options = default_vector_style(Style(smooth=True))
+        self.glyphs = tk.BooleanVar(self, False)
+        self.glyph_data = ()
+        self.glyph_peak = 0.
+        self.vector_key = None
+        presentation = ttk.Frame(self, padding=(0,0,0,6))
+        presentation.pack(fill="x")
+        ttk.Checkbutton(presentation, text="Vetores de velocidade", variable=self.glyphs,
+                        command=self.refresh).pack(side="left")
+        ttk.Button(presentation, text="Aparência…", command=lambda: settings(self)).pack(side="left", padx=8)
+        ttk.Button(presentation, text="Exportar PNG…", command=lambda: export_png(self)).pack(side="right")
         self.volume_bar = ttk.Frame(self, padding=(0, 0, 0, 5))
         for axis in ("Iso", "XY", "XZ", "YZ"):
             ttk.Button(self.volume_bar, text=axis, width=4,
@@ -323,6 +344,16 @@ class FieldViewer(ttk.Frame):
         self.native_planar = native_planar
         self.skip_initial = skip_initial
         self._probe_text=None
+        self._sampler = None
+        self.vector_key = self.vector_values = None
+        self._pressure_cache = None
+        self.glyph_data = ()
+        self._cut_surface = self._cut_glyph_key = self._cut_rows = None
+        self.periodic_planes = ()
+        self.wrap_streams = True
+        self._smooth_cache = self._vertex_rgb = None
+        self._sample_grid = self._sample_sites = None
+        self.vector_grid = None
         self.grid = self.cache = self.values = None
         self.volume_surface = self.volume.surface = None
         self.volume.polylines = ()
@@ -458,7 +489,7 @@ class FieldViewer(ttk.Frame):
 
     def _zoom(self, event):
         if self.values:
-            centre = (self.canvas.winfo_width() - 30) / 2, self.canvas.winfo_height() / 2
+            centre = getattr(self, "plot_center", (self.canvas.winfo_width()/2, self.canvas.winfo_height()/2))
             self.camera.zoom(event.x, event.y, centre, wheel_steps(event))
             self._schedule_redraw()
 
@@ -471,9 +502,9 @@ class FieldViewer(ttk.Frame):
             return
         try:
             native = self.native_volume or self.native_planar
-            project = None if native else Project.load(self.case / "input.json")
+            project = None if native else read_data(self, "Carregando projeto", Project.load, self.case / "input.json")
             self.transient = native or project.flow.transient
-            self.fields=CaseFields(self.case,decomposed=True if project and project.flow.decomposed_results else None)
+            self.fields=read_data(self, "Buscando instantes", CaseFields, self.case,decomposed=True if project and project.flow.decomposed_results else None)
             times = self.fields.times
             if self.skip_initial or (project and project.flow.selected_reconstruction):
                 times = [time for time in times if float(time) > 0]
@@ -485,11 +516,11 @@ class FieldViewer(ttk.Frame):
             if self.quantity.get() not in available:
                 self.quantity.set(available[0])
             if self.native_planar:
-                self.grid = FittedMesh.load(self.case / "constant/polyMesh")
+                self.grid = read_data(self, "Carregando malha 2D", FittedMesh.load, self.case / "constant/polyMesh")
                 depth = 1
             elif self.native_volume or not project.geometry.planar:
-                self.grid = VolumeMesh(self.case / "constant/polyMesh")
-                self.volume_surface = self.grid.surface()
+                self.grid = read_data(self, "Carregando malha 3D", VolumeMesh, self.case / "constant/polyMesh")
+                self.volume_surface = read_data(self, "Preparando superfície", self.grid.surface)
                 self.volume.bounds = self.grid.low, self.grid.high
                 self.volume_mesh_key = None
                 self.section_kind.set("Superfície")
@@ -515,11 +546,15 @@ class FieldViewer(ttk.Frame):
                     self.meshes[time] = mesh
                 depth = 1
             elif project.mesh.method in ("ogrid", "local", "snappy2d", "gmsh") or project.refinement_regions or project.mesh.refine_outer_walls:
-                self.grid = FittedMesh.load(self.case / "constant/polyMesh")
+                self.grid = read_data(self, "Carregando malha 2D", FittedMesh.load, self.case / "constant/polyMesh")
                 depth = 1
             else:
-                self.grid = Grid.load(self.case, project)
+                self.grid = read_data(self, "Carregando grade", Grid.load, self.case, project)
                 depth = self.grid.shape[2]
+            self._stream_project = project
+            if self.grid is not None:
+                self.periodic_planes = cyclic_planes(self.case/"constant/polyMesh", self.grid, project,
+                                                     not self.volume_mode)
             self.frames = times
             self.quantities.configure(state="readonly")
             self.times.configure(state="readonly", values=times)
@@ -539,13 +574,22 @@ class FieldViewer(ttk.Frame):
         key = (self.time.get(), QUANTITIES[self.quantity.get()][0])
         try:
             if key[0] in self.meshes and self.meshes[key[0]] != self.mesh_path:
-                self.grid = self.adaptive_mesh_type.load(self.meshes[key[0]])
+                self.grid = read_data(self, "Carregando malha adaptativa", self.adaptive_mesh_type.load, self.meshes[key[0]])
+                self.periodic_planes = cyclic_planes(self.meshes[key[0]], self.grid, self._stream_project, True)
                 self.mesh_path = self.meshes[key[0]]
             if self.cache is None or self.cache[0] != key:
-                self.cache = key, field_data(self.case, key[0], self.grid, key[1],reader=self.fields)
+                self.cache = key, read_data(self, f"Carregando {key[1]} · {key[0]}", field_data, self.case, key[0], self.grid, key[1],reader=self.fields)
             values = self.cache[1]
             self.values = self.grid.slice(values, int(self.layer.get()) - 1) if isinstance(self.grid, Grid) else values
             self.color_cache = None
+            self.glyph_data = ()
+            self._cut_glyph_key = None
+            self.glyph_error = ""
+            if self.glyphs.get() and not self.volume_mode:
+                try:
+                    self._planar_vectors()
+                except (OSError, ValueError) as error:
+                    self.glyph_error = f"Vetores indisponíveis: {error}"
             if self.volume_mode:
                 self.error = ""
                 self.redraw()
@@ -554,11 +598,10 @@ class FieldViewer(ttk.Frame):
                 self.raster_grid = self.grid
                 self.raster = None
                 if isinstance(self.grid, FittedMesh):
-                    self.raster = PlanarRaster.build(self.grid.polygons)
+                    self.raster = read_data(self, "Preparando visualização 2D", PlanarRaster.build, self.grid.polygons)
                 elif isinstance(self.grid, PlanarMesh):
-                    self.raster = PlanarRaster.build(
-                        ((a, b), (c, b), (c, d), (a, d)) for a, b, c, d in self.grid.rectangles
-                    )
+                    rectangles = (((a, b), (c, b), (c, d), (a, d)) for a, b, c, d in self.grid.rectangles)
+                    self.raster = read_data(self, "Preparando visualização 2D", PlanarRaster.build, rectangles)
             self.error = ""
         except (OSError, ValueError) as error:
             self.values = None
@@ -575,10 +618,14 @@ class FieldViewer(ttk.Frame):
         self.redraw()
 
     def _edit_streamlines(self):
-        dialog = tk.Toplevel(self, padx=15, pady=12)
+        self.pause()
+        dialog = tk.Toplevel(self)
+        dialog.configure(background=ttk.Style(self).lookup("TFrame", "background"))
+        panel = ttk.Frame(dialog, padding=(18, 15))
+        panel.pack(fill="both", expand=True)
+        panel.columnconfigure(1, weight=1)
         dialog.title("Traçado de linhas de corrente")
         dialog.transient(self.winfo_toplevel())
-        dialog.grab_set()
         seed_modes = {"Grade": "grade", "Linha": "line", "Ponto": "point"}
         directions = {"Ambos os sentidos": "both", "A favor do fluxo": "forward", "Contra o fluxo": "backward"}
         mode, direction, count, length, arrows, colored = self.stream_options
@@ -592,15 +639,18 @@ class FieldViewer(ttk.Frame):
             (("Sementes", seed, tuple(seed_modes)), ("Sentido", traversal, tuple(directions)),
              ("Número de sementes", resolution, ()), ("Comprimento máximo, m (0 = auto)", limit, ()))
         ):
-            ttk.Label(dialog, text=label).grid(row=row, column=0, sticky="w", pady=4, padx=(0, 10))
-            widget = (ttk.Combobox(dialog, textvariable=var, values=choices, state="readonly", width=19)
-                      if choices else ttk.Entry(dialog, textvariable=var, width=21))
+            ttk.Label(panel, text=label).grid(row=row, column=0, sticky="w", pady=4, padx=(0, 10))
+            widget = (ttk.Combobox(panel, textvariable=var, values=choices, state="readonly", width=19)
+                      if choices else ttk.Entry(panel, textvariable=var, width=21))
             widget.grid(row=row, column=1, sticky="ew")
-        ttk.Checkbutton(dialog, text="Setas indicando o fluxo", variable=arrow).grid(row=4, columnspan=2, sticky="w")
-        ttk.Checkbutton(dialog, text="Cor da linha por velocidade no plano XY", variable=color).grid(row=5, columnspan=2, sticky="w")
-        ttk.Checkbutton(dialog, text="Mostrar campo de fundo", variable=background).grid(row=6, columnspan=2, sticky="w")
+        ttk.Checkbutton(panel, text="Setas indicando o fluxo", variable=arrow).grid(row=4, columnspan=2, sticky="w")
+        ttk.Checkbutton(panel, text="Cor da linha por velocidade no plano XY", variable=color).grid(row=5, columnspan=2, sticky="w")
+        ttk.Checkbutton(panel, text="Mostrar campo de fundo", variable=background).grid(row=6, columnspan=2, sticky="w")
+        periodic = tk.BooleanVar(dialog, self.wrap_streams and bool(self.periodic_planes))
+        ttk.Checkbutton(panel, text="Continuar nas faces periódicas do caso", variable=periodic,
+                        state="normal" if self.periodic_planes else "disabled").grid(row=7,columnspan=2,sticky="w")
         note = tk.StringVar()
-        ttk.Label(dialog, textvariable=note, wraplength=370).grid(row=7, columnspan=2, sticky="w", pady=4)
+        ttk.Label(panel, textvariable=note, wraplength=370).grid(row=8, columnspan=2, sticky="w", pady=4)
 
         def apply(place):
             try:
@@ -615,6 +665,8 @@ class FieldViewer(ttk.Frame):
                 note.set("Escolha Linha ou Ponto para posicionar na vista.")
                 return
             self.stream_options = (selected, directions[traversal.get()], n, maximum, arrow.get(), color.get())
+            if self.periodic_planes:
+                self.wrap_streams = periodic.get()
             self.show_field = background.get()
             if place or selected != mode:
                 self.seed_positions = ()
@@ -626,22 +678,68 @@ class FieldViewer(ttk.Frame):
             dialog.destroy()
             self.refresh()
 
-        ttk.Button(dialog, text="Posicionar na vista", command=lambda: apply(True)).grid(row=8, column=0, sticky="w")
-        ttk.Button(dialog, text="Aplicar", style="Accent.TButton", command=lambda: apply(False)).grid(row=8, column=1, sticky="e")
+        ttk.Button(panel, text="Posicionar na vista", command=lambda: apply(True)).grid(row=9, column=0, sticky="w")
+        ttk.Button(panel, text="Aplicar", style="Accent.TButton", command=lambda: apply(False)).grid(row=9, column=1, sticky="e")
+        dialog.grab_set()
         dialog.bind("<Escape>", lambda _: dialog.destroy())
+
+    def _vectors(self):
+        key = self.time.get(), self.layer.get()
+        if self.vector_key != key or getattr(self, "vector_grid", None) is not self.grid:
+            values = read_data(self, "Lendo velocidade", self.fields.read, key[0], "U", "vector", self.grid.count, vectors=True)
+            if isinstance(self.grid, Grid):
+                values = self.grid.slice(values, int(key[1])-1)
+            self._sampler = None
+            self.vector_values = values
+            self.vector_grid = self.grid
+            self.vector_key = key
+        return self.vector_values
+
+    def _glyph_samples(self, vectors):
+        style = self.style_options
+        pressure = None
+        if PRESSURE in (style.color_by,style.length_by):
+            if QUANTITIES[self.quantity.get()][0] == "p":
+                pressure = self.values
+            else:
+                key = self.time.get(),self.layer.get()
+                cached = getattr(self, "_pressure_cache", None)
+                if cached is None or cached[0] is not self.grid or cached[1] != key:
+                    pressure = read_data(self, "Lendo pressão", self.fields.read, key[0],"p","scalar",self.grid.count)
+                    if isinstance(self.grid,Grid):
+                        pressure = self.grid.slice(pressure,int(key[1])-1)
+                    self._pressure_cache = self.grid,key,pressure
+                pressure = self._pressure_cache[2]
+        rows = list(glyph_values(self._sample_sites,vectors,self.values))
+        return rows, mapped_fields(style,rows,self._sample_sites,pressure)
+
+    def _planar_vectors(self):
+        if self.style_options.sampling == BOUNDS and self.stream_grid is not self.grid:
+            self.stream_grid = self.grid
+            self.stream_locator = read_data(self, "Indexando células", cell_locator, self.grid)
+            self.stream_key = None
+        vectors = self._vectors()
+        style = self.style_options
+        key = (style.sampling,style.stride,style.count,style.seed,self.layer.get())
+        if getattr(self,"_sample_grid",None) is not self.grid or self._sample_key != key:
+            self._sample_sites = read_data(self, "Preparando vetores", lambda *a: tuple(planar_samples(*a)), self.grid,self.stream_locator,vectors,style)
+            self._sample_grid = self.grid
+            self._sample_key = key
+        samples,self.glyph_mapping = self._glyph_samples(vectors)
+        rows = [(x,y,*vector[:2],speed,value) for (x,y),vector,speed,value in samples]
+        self.glyph_peak = max((row[4] for row in rows),default=0.)
+        self.glyph_data = rows
 
     def _refresh_streamlines(self):
         if self.stream_grid is not self.grid:
             self.stream_grid = self.grid
-            self.stream_locator = cell_locator(self.grid)
+            self.stream_locator = read_data(self, "Indexando células", cell_locator, self.grid)
             self.stream_key = None
         time, layer = self.time.get(), self.layer.get()
-        key = time, layer, self.stream_options, self.seed_positions
+        key = time, layer, self.stream_options, self.seed_positions, self.wrap_streams
         if self.stream_key == key:
             return
-        vectors = self.fields.read(time,'U','vector',self.grid.count,vectors=True)
-        if isinstance(self.grid, Grid):
-            vectors = self.grid.slice(vectors, int(layer) - 1)
+        vectors = self._vectors()
         x0, y0, _ = self.grid.low
         x1, y1, _ = self.grid.high
         mode, direction, count, length, _, colored = self.stream_options
@@ -654,10 +752,15 @@ class FieldViewer(ttk.Frame):
             seeds = [tuple(p + (q - p) * (i + .5) / count for p, q in zip(a, b)) for i in range(count)]
         else:
             seeds = grid_seeds((x0, y0, x1, y1), count)
-        sample = velocity_sampler(self.grid, self.stream_locator, vectors)
+        planes = self.periodic_planes if self.wrap_streams else ()
+        axes = {i for plane in planes for i,n in enumerate(plane.outward) if abs(n)==1}
+        if getattr(self,"_sampler",None) is None or self._sampler_axes != axes:
+            self._sampler = read_data(self, "Preparando velocidades", velocity_sampler, self.grid, self.stream_locator, vectors, axes)
+            self._sampler_axes = axes
+        sample = self._sampler
         maximum = length or max(x1 - x0, y1 - y0) * 1.1
-        self.stream_paths = trace((x0, y0, x1, y1), self.stream_locator, vectors, seeds=seeds,
-                                  direction=direction, max_length=maximum, sample=sample)
+        self.stream_paths = read_data(self, "Traçando linhas de corrente", trace, (x0, y0, x1, y1), self.stream_locator, vectors, seeds=seeds,
+                                  direction=direction, max_length=maximum, sample=sample, planes=planes)
         self.stream_colors = ()
         if colored:
             scale = max((math.hypot(*v[:2]) for v in vectors if v is not None), default=0.) or 1.
@@ -678,7 +781,8 @@ class FieldViewer(ttk.Frame):
         active_gpu=None
         if not canvas.winfo_ismapped():return
         self.pan_pending = False
-        background, text, grid_color = THEMES[self.dark]
+        style = self.style_options
+        background, text, grid_color = style.theme(*THEMES[self.dark])
         canvas.configure(background=background)
         canvas.delete("all")
         self.bounds = None
@@ -699,25 +803,33 @@ class FieldViewer(ttk.Frame):
         nx, ny, nz = (0, 0, 1) if adaptive or fitted else self.grid.shape
         x0, y0, z0 = self.grid.low
         x1, y1, z1 = self.grid.high
-        scale = self.camera.scale * min((width - 140) / (x1 - x0), (height - 115) / (y1 - y0))
+        margin_left = 146 if style.position == "Esquerda" else 46
+        margin_right = 112 if style.position == "Direita" else 34
+        margin_bottom = 114 if style.position == "Inferior" else 46
+        margin_top = 42
+        if not style.axes and not style.title and style.position == "Oculta":
+            margin_top = margin_bottom = margin_left = margin_right = 0
+        self.plot_center = (width+margin_left-margin_right)/2, (height+margin_top-margin_bottom)/2
+        scale = self.camera.scale * min(max(1,width-margin_left-margin_right-16)/(x1-x0),
+                                        max(1,height-margin_bottom-margin_top-18)/(y1-y0))
         image_width = max(1, round((x1 - x0) * scale))
         image_height = max(1, round((y1 - y0) * scale))
         offset_x, offset_y = self.camera.offset
-        left = round((width - 30 - image_width) / 2 + offset_x)
-        top = round((height - image_height) / 2 + offset_y)
+        left = round((width + margin_left - margin_right - image_width) / 2 + offset_x)
+        top = round((height + margin_top - margin_bottom - image_height) / 2 + offset_y)
         right, bottom = left + image_width, top + image_height
         self.bounds = left, top, right, bottom
-        visible = max(38, left), max(42, top), min(width - 89, right), min(height - 43, bottom)
+        visible = max(margin_left, left), max(margin_top, top), min(width-margin_right, right), min(height-margin_bottom, bottom)
         start_x, start_y, end_x, end_y = visible
         palette_name = self.colormap.get()
         palette = PALETTES[palette_name]
-        key = self.dark, palette_name
+        key = background, palette_name, style.minimum, style.maximum
         if self.color_cache is None or self.color_cache[0] != key:
             valid = [value for value in self.values if value is not None]
             if valid:
-                lo, hi = min(valid), max(valid)
+                lo, hi = style.limits(valid)
                 solid = bytes.fromhex(background[1:])
-                colors = [solid if value is None else palette[128 if hi == lo else round(255 * (value - lo) / (hi - lo))]
+                colors = [solid if value is None else palette[palette_index(value, lo, hi)]
                           for value in self.values]
                 self.color_cache = key, lo, hi, b"".join(colors) if self.raster else colors
             else:
@@ -726,18 +838,26 @@ class FieldViewer(ttk.Frame):
         if colors is None:
             canvas.create_text(width / 2, height / 2, text="Esta camada não possui células de fluido.", fill=text)
             return
-        flat = hi == lo
         field_visible = self.show_field or not self.streamlines.get()
         active_gpu=try_gpu(canvas)
         if active_gpu:
             if getattr(self,"_planar_grid",None) is not self.grid:
                 self._planar_grid=self.grid
-                self._planar_surface=field_surface(self.grid)
+                self._planar_surface=read_data(self, "Preparando superfície", field_surface, self.grid)
             packed=colors if isinstance(colors,bytes) else b"".join(colors)
             if not field_visible:packed=bytes.fromhex(background[1:])*len(self.values)
+            vertex_rgb = None
+            if field_visible and style.smooth:
+                if getattr(self, "_smooth_cache", None) is not self.color_cache:
+                    self._vertex_rgb = read_data(self, "Preparando cores", vertex_colors, self.grid, self.values,
+                        lambda value: palette[palette_index(value,lo,hi)], bytes.fromhex(background[1:]))
+                    self._smooth_cache = self.color_cache
+                vertex_rgb = self._vertex_rgb
+            else:
+                self._smooth_cache = self._vertex_rgb = None
             active_gpu.render(self._planar_surface,packed,width,height,((x0,y0,0),(x1,y1,0)),0,math.pi/2,
                               image_width/(x1-x0),((left+right)/2,(top+bottom)/2),bytes.fromhex(background[1:]),
-                              shaded=False,clip=visible if end_x>start_x and end_y>start_y else (0,0,0,0))
+                              shaded=False,vertex_rgb=vertex_rgb,clip=visible if end_x>start_x and end_y>start_y else (0,0,0,0))
             active_gpu.world_lines(((self._planar_surface.outlines if self.edges.get() and field_visible else (),grid_color,1),))
         if end_x > start_x and end_y > start_y:
             self.visible = visible
@@ -791,9 +911,12 @@ class FieldViewer(ttk.Frame):
                     projected = [(left + (x - x0) * sx, bottom - (y - y0) * sy) for x, y in path]
                     for line in visible_runs(projected, visible):
                         coordinates = [coordinate for point in line for coordinate in point]
-                        canvas.create_line(*coordinates, width=2, fill="#17251f", tags="field")
-                        color = self.stream_colors[index] if self.stream_colors else "#fff1d4"
-                        canvas.create_line(*coordinates, fill=color, tags=("field", "streamline"))
+                        canvas.create_line(*coordinates, width=style.thickness+1, fill="#17251f", tags="field")
+                        color = self.stream_colors[index] if self.stream_colors else style.line
+                        canvas.create_line(*coordinates, width=style.thickness, fill=color, tags=("field", "streamline"))
+                        if style.dots:
+                            for px,py in line[::max(1,len(line)//10)]:
+                                canvas.create_oval(px-3,py-3,px+3,py+3,fill=color,outline="#17251f",tags="field")
                         if self.stream_options[4]:
                             a, b = line[(len(line) - 1) // 2:][:2]
                             dx, dy = b[0] - a[0], b[1] - a[1]
@@ -805,43 +928,39 @@ class FieldViewer(ttk.Frame):
                 if self.seed_pick:
                     canvas.create_text(18, height - 29, anchor="sw", fill=text,
                                        text=f"Clique para posicionar · faltam {self.seed_pick}", tags="field")
+            if self.glyphs.get() and self.glyph_data:
+                rows = ((left+(x-x0)*image_width/(x1-x0), bottom-(y-y0)*image_height/(y1-y0), u, -v, speed, value)
+                        for x,y,u,v,speed,value in self.glyph_data)
+                arrows(canvas, rows, style, visible, (palette, lo, hi, self.glyph_peak), active_gpu, text, self.glyph_mapping)
             positions = self.markers.get(self.time.get(), ())
             radius = max(3.5, self.volume.marker_radius * scale)
             for x, y, _ in positions:
                 px = left + (x - x0) * image_width / (x1 - x0)
                 py = bottom - (y - y0) * image_height / (y1 - y0)
                 if start_x <= px < end_x and start_y <= py < end_y:
-                    draw_particle(canvas, px, py, radius)
-            canvas.create_rectangle(*visible, outline=grid_color)
-            canvas.create_text(start_x, end_y + 11, text=f"{x0 + (start_x - left) * (x1 - x0) / image_width:.4g}",
-                               anchor="n", fill=text)
-            canvas.create_text(end_x, end_y + 11, text=f"{x0 + (end_x - left) * (x1 - x0) / image_width:.4g}",
-                               anchor="n", fill=text)
-            canvas.create_text((start_x + end_x) / 2, end_y + 22, text="X (m)", fill=text)
-            canvas.create_text(start_x - 4, start_y, text=f"{y1 - (start_y - top) * (y1 - y0) / image_height:.4g}",
-                               anchor="e", fill=text)
-            canvas.create_text(start_x - 4, end_y, text=f"{y1 - (end_y - top) * (y1 - y0) / image_height:.4g}",
-                               anchor="e", fill=text)
-            canvas.create_text(12, (start_y + end_y) / 2, text="Y (m)", angle=90, fill=text)
+                    draw_particle(canvas, px, py, radius, style.particle)
+            if style.axes:
+                canvas.create_rectangle(*visible, outline=grid_color)
+                canvas.create_text(start_x, end_y + 11, text=f"{x0 + (start_x - left) * (x1 - x0) / image_width:.4g}",
+                                   anchor="n", fill=text)
+                canvas.create_text(end_x, end_y + 11, text=f"{x0 + (end_x - left) * (x1 - x0) / image_width:.4g}",
+                                   anchor="n", fill=text)
+                canvas.create_text((start_x + end_x) / 2, end_y + 22, text="X (m)", fill=text)
+                canvas.create_text(start_x - 4, start_y, text=f"{y1 - (start_y - top) * (y1 - y0) / image_height:.4g}",
+                                   anchor="e", fill=text)
+                canvas.create_text(start_x - 4, end_y, text=f"{y1 - (end_y - top) * (y1 - y0) / image_height:.4g}",
+                                   anchor="e", fill=text)
+                canvas.create_text(margin_left-34, (start_y + end_y) / 2, text="Y (m)", angle=90, fill=text)
         units = QUANTITIES[self.quantity.get()][1]
-        legend_x = width - 75
-        bar_top, bar_bottom = 61, height - 54
-        if field_visible or self.stream_colors:
-            if not field_visible:
+        field_scale = field_visible or (self.glyphs.get() and style.color_by == "Campo exibido")
+        if field_scale or (self.streamlines.get() and self.stream_colors):
+            if not field_scale:
                 units, lo, hi = "Uxy (m/s)", 0., self.stream_color_scale
-                palette, flat = PALETTES[next(iter(PALETTES))], False
-            for i in range(64):
-                y = bar_top + i * (bar_bottom - bar_top) / 64
-                value = 128 if flat else 255 - 4 * i
-                shade = "#" + palette[value].hex()
-                canvas.create_rectangle(legend_x, y, legend_x + 14, y + (bar_bottom - bar_top) / 64 + 1,
-                                        fill=shade, width=0)
-            canvas.create_text(legend_x, bar_top - 16, text=units, anchor="w", fill=text)
-            canvas.create_text(legend_x + 20, bar_top, text=f"{hi:.4g}", anchor="nw", fill=text)
-            canvas.create_text(legend_x + 20, bar_bottom, text=f"{lo:.4g}", anchor="sw", fill=text)
-        if field_visible and self.streamlines.get() and self.stream_colors:
-            canvas.create_text(legend_x, height - 32, text=f"Linhas: Uxy\n0–{self.stream_color_scale:.3g} m/s",
-                               anchor="w", fill=text)
+                palette = PALETTES[next(iter(PALETTES))]
+            legend(canvas, style, palette, lo, hi, units, text)
+        if field_scale and self.streamlines.get() and self.stream_colors and style.position != "Oculta":
+            canvas.create_text(width-12, height-22, text=f"Linhas: Uxy 0–{self.stream_color_scale:.3g} m/s",
+                               anchor="ne", fill=text)
         stamp = f"t = {self.time.get()} s" if self.transient else f"iteração {self.time.get()}"
         title = f"{self.quantity.get()} · {stamp}"
         if adaptive or fitted:
@@ -850,16 +969,20 @@ class FieldViewer(ttk.Frame):
             layer = int(self.layer.get()) - 1
             z = sum(self.grid.edges[2][layer:layer + 2]) / 2
             title += f" · corte XY em Z = {z:.5g} m"
-        canvas.create_text(18, 18, text=title, anchor="nw", fill=text, font=("Segoe UI", 11, "bold"))
-        if self.stream_error:
-            canvas.create_text(18, height - 10, text=self.stream_error, anchor="sw", fill=text, width=width - 36)
+        if style.title:
+            canvas.create_text(18, 18, text=title, anchor="nw", fill=text, font=("Segoe UI", 11, "bold"))
+        if self.stream_error or getattr(self, "glyph_error", ""):
+            canvas.create_text(18, height - 10, text=self.stream_error or self.glyph_error, anchor="sw", fill=text, width=width - 36)
 
-        if getattr(self,"_probe_text",None):
+        if getattr(self,"_probe_text",None) and not getattr(canvas,"exporting",False):
             canvas.create_text(18,height-13,anchor="sw",fill=text,tags="cursor",text=self._probe_text)
         if active_gpu:active_gpu.present()
 
     def _set_volume_mode(self, enabled):
         self.volume_mode = enabled
+        if not enabled and self.style_options.sampling == VOLUME:
+            from dataclasses import replace
+            self.style_options = replace(self.style_options,sampling=AREA)
         if enabled:
             if getattr(self.canvas,"gpu",None):self.canvas.gpu.hide()
             self.canvas.pack_forget()
@@ -883,11 +1006,18 @@ class FieldViewer(ttk.Frame):
         section = self.section_kind.get()
         self.cut.state(["disabled"] if section in ("Superfície", "Partículas") else ["!disabled"])
         if section.startswith("Corte"):
+            if self.style_options.sampling == VOLUME:
+                from dataclasses import replace
+                self.style_options = replace(self.style_options,sampling=AREA)
             self.volume.orient({"X": "YZ", "Y": "XZ", "Z": "XY"}[section[-1]])
         self.redraw()
 
     def _render_volume(self):
         self.volume.dark = self.dark
+        self.volume.style_options = self.style_options
+        self.volume.glyph_data = ()
+        self.volume.volume_cloud = False
+        self.volume.glyph_notice = ""
         self.volume.markers = self.markers.get(self.time.get(), ()) if self.values else ()
         self.volume.markers_only = self.section_kind.get() == "Partículas" and bool(self.values)
         if not self.values:
@@ -909,8 +1039,8 @@ class FieldViewer(ttk.Frame):
         if mode == "Linhas 3D":
             trace_key = self.time.get(), key[1]
             if self.volume_trace_key != trace_key:
-                vectors = self.fields.read(trace_key[0],'U','vector',self.grid.count,vectors=True)
-                self.volume.polylines = self.grid.streamlines(vectors, key[1])
+                vectors = read_data(self, "Lendo velocidade", self.fields.read, trace_key[0],'U','vector',self.grid.count,vectors=True)
+                self.volume.polylines = read_data(self, "Traçando linhas 3D", self.grid.streamlines, vectors, key[1], self.periodic_planes)
                 self.volume_trace_key = trace_key
             self.volume.surface = self.volume.legend = None
             self.volume_mesh_key = None
@@ -922,18 +1052,47 @@ class FieldViewer(ttk.Frame):
         self.volume_trace_key = None
         if self.volume_mesh_key != key:
             self.volume.surface = (self.volume_surface if mode == "Superfície" else
-                                   self.grid.slice("XYZ".index(mode[-1]), key[1]))
+                                   read_data(self, "Preparando corte", self.grid.slice, "XYZ".index(mode[-1]), key[1]))
             self.volume_mesh_key = key
         palette = PALETTES[self.colormap.get()]
         if self.color_cache is None or self.color_cache[0] != self.colormap.get():
-            lo, hi = min(self.values), max(self.values)
-            colors = b"".join(palette[128 if hi == lo else round(255 * (value - lo) / (hi - lo))]
+            lo, hi = self.style_options.limits(self.values)
+            colors = b"".join(palette[palette_index(value, lo, hi)]
                               for value in self.values)
             self.color_cache = self.colormap.get(), lo, hi, colors
         _, lo, hi, self.volume.colors = self.color_cache
+        if self.glyphs.get():
+            cloud = mode == "Superfície" and self.style_options.sampling == VOLUME
+            if mode.startswith("Corte") or cloud:
+                try:
+                    vectors = self._vectors()
+                    surface = self.volume.surface
+                    style = self.style_options
+                    sample_key = (style.sampling,style.stride,style.count,style.seed)
+                    key = (id(surface), id(vectors), id(self.values), sample_key,style.color_by,style.length_by)
+                    if getattr(self, "_cut_glyph_key", None) != key or self._cut_surface is not surface:
+                        if getattr(self,"_sample_grid",None) is not surface or self._sample_key != sample_key:
+                            self._sample_sites = read_data(self, "Preparando vetores", lambda *a: tuple(spatial_samples(*a)), self.grid,surface,style)
+                            self._sample_key = sample_key
+                            self._sample_grid = surface
+                        rows,self.volume.glyph_mapping = self._glyph_samples(vectors)
+                        self._cut_surface = surface
+                        self._cut_rows = rows
+                        self._cut_glyph_key = key
+                        self.volume.glyph_peak = max((r[2] for r in rows), default=0.)
+                    self.volume.glyph_data = self._cut_rows
+                    self.volume.volume_cloud = cloud
+                    if not self._cut_rows:
+                        self.volume.glyph_notice = "Nenhum vetor encontrado nesta região."
+                except (OSError, ValueError) as error:
+                    self.volume.glyph_notice = f"Vetores indisponíveis: {error}"
+            else:
+                self.volume.glyph_notice = "Selecione um corte para ver os vetores."
         self.volume.wire = self.edges.get()
         self.volume.shaded = mode == "Superfície" and self.volume_light.get()
         self.volume.legend = palette, lo, hi, QUANTITIES[self.quantity.get()][1]
+        if self.volume.volume_cloud:
+            mode = f"Volume · {len(self.volume.glyph_data)} amostras"
         self.volume.caption = f"{self.quantity.get()} · {self.time.get()} · {mode}"
         if self.volume.markers:
             self.volume.caption += f"\n{len(self.volume.markers)} partículas · símbolos ampliados quando necessário"

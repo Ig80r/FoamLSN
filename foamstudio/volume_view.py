@@ -2,6 +2,8 @@
 
 import ctypes as ct
 import math
+from .stream_periodic import advance
+from .result_style import Style, arrows, legend
 import time
 import tkinter as tk
 from array import array
@@ -229,7 +231,7 @@ class VolumeMesh:
 
         return lookup
 
-    def streamlines(self, vectors, fraction):
+    def streamlines(self, vectors, fraction, planes=()):
         lx, ly, lz = (q-p for p, q in zip(self.low, self.high))
         step = min(lx, ly, lz) / 45
         count = min(480, math.ceil(math.hypot(lx, ly, lz) / step))
@@ -255,10 +257,19 @@ class VolumeMesh:
                 initial = direction(start)
                 if not initial:
                     break
-                middle = direction(tuple(p + v*step/2 for p, v in zip(start, initial)))
+                mid = tuple(p + v*step/2 for p, v in zip(start, initial))
+                middle = direction(advance(start,mid,planes)[0] if planes else mid)
                 if not middle:
                     break
                 end = tuple(p + v*step for p, v in zip(start, middle))
+                if planes:
+                    end, crossings = advance(start,end,planes)
+                    for exit_point,entry in crossings:
+                        if math.dist(line[-1],exit_point)>step*1e-7:
+                            line.append(exit_point)
+                        if len(line)>1:
+                            paths.append(line)
+                        line = [entry]
                 if not direction(end):
                     break
                 line.append(end)
@@ -267,9 +278,9 @@ class VolumeMesh:
         return tuple(paths)
 
 
-def draw_particle(canvas, x, y, radius):
+def draw_particle(canvas, x, y, radius, color="#ffb14a"):
     canvas.create_oval(x - radius, y - radius, x + radius, y + radius,
-                       fill="#ffb14a", outline="#29241a", tags="particle")
+                       fill=color, outline="#29241a", tags="particle")
     canvas.create_oval(x - .5 * radius, y - .6 * radius, x, y - .1 * radius,
                        fill="#ffe5a1", outline="", tags="particle-highlight")
 
@@ -277,6 +288,12 @@ def draw_particle(canvas, x, y, radius):
 class VolumeView(tk.Canvas):
     def __init__(self, parent, picked=None, moved=None):
         super().__init__(parent, highlightthickness=0, height=270)
+        self.style_options = Style()
+        self.volume_cloud = False
+        self._empty_surface = Surface((),(),())
+        self.glyph_data = ()
+        self.glyph_mapping = {}
+        self.glyph_notice = ""
         self.dark = True
         self.surface = None
         self.bounds = None
@@ -429,6 +446,8 @@ class VolumeView(tk.Canvas):
         self.delete("all")
         self.labels = None
         bg, fg = ("#151B1A", "#DCE5DD") if self.dark else ("#F5F5EF", "#293B30")
+        style = self.style_options
+        bg, fg, _ = style.theme(bg, fg, "")
         self.configure(background=bg)
         width, height = self.winfo_width(), self.winfo_height()
         active_gpu=None
@@ -456,11 +475,11 @@ class VolumeView(tk.Canvas):
             gpu=try_gpu(self) if not self.polylines and not self.markers_only else None
             if gpu:
                 active_gpu=gpu
-                gpu.render(self.surface,self.colors,width,height,self.bounds,self.angle,self.elevation,
+                gpu.render(self._empty_surface if self.volume_cloud else self.surface,self.colors,width,height,self.bounds,self.angle,self.elevation,
                            scale,(ox,oy),bytes.fromhex(bg[1:]),
                            wire=self.wire and not self.surface.outlines,shaded=self.shaded)
-            projected = [project(p) for p in self.surface.points] if self.surface and not gpu and not self.markers_only else []
-            if self.markers_only:
+            projected = [project(p) for p in self.surface.points] if self.surface and not gpu and not (self.markers_only or self.volume_cloud) else []
+            if self.markers_only or self.volume_cloud:
                 for corner in product(*zip(low, high)):
                     for axis in range(3):
                         if corner[axis] == low[axis]:
@@ -473,7 +492,7 @@ class VolumeView(tk.Canvas):
                     self.create_text(*project(high_axis)[:2], text="XYZ"[axis], anchor="s", fill=color)
                 for path in self.polylines:
                     self.create_line(*(v for p in path for v in project(p)[:2]),
-                                     fill="#82bd91" if self.dark else "#347643", width=2, arrow="last")
+                                     fill=style.line, width=style.thickness, arrow="last")
             elif gpu:
                 pass
             elif _draw:
@@ -505,28 +524,30 @@ class VolumeView(tk.Canvas):
                                         fill="#" + color.hex(),
                                         outline=bg if self.wire and not self.surface.outlines else "",
                                         tags=f"cell:{group}")
-            if self.surface and self.wire and not active_gpu and not self.markers_only:
+            if self.surface and self.wire and not active_gpu and not (self.markers_only or self.volume_cloud):
                 for start, end in self.surface.outlines:
                     self.create_line(*project(start)[:2], *project(end)[:2], fill="#364b44")
             if not active_gpu and self.context_lines and self.surface and self.surface.triangles:
                 for start,end in self.context_lines:
                     self.create_line(*project(start)[:2],*project(end)[:2],fill="#678b72",width=1)
+            if active_gpu:
+                active_gpu.world_lines(((self.surface.outlines if self.wire and not self.volume_cloud else (),"#364b44",1),
+                                        (self.context_lines,"#678b72",1)))
+            if self.glyph_data:
+                rows = ((*project(p)[:2], a*u+b*v, -((-b*u+a*v)*d+w*c), speed, value)
+                        for p,(u,v,w),speed,value in self.glyph_data)
+                arrows(self, rows, style, (0,0,width,height), (*self.legend[:3], self.glyph_peak), active_gpu, fg, self.glyph_mapping)
             radius = max(3.5, self.marker_radius * scale)
             for x, y, _ in sorted((project(point) for point in self.markers), key=lambda point: point[2]):
                 if -radius <= x <= width + radius and -radius <= y <= height + radius:
-                    draw_particle(self, x, y, radius)
-        self.create_text(12, 12, text=self.caption, anchor="nw", fill=fg)
+                    draw_particle(self, x, y, radius, style.particle)
+        if style.title:
+            self.create_text(12, 12, text=self.caption, anchor="nw", fill=fg)
+        if self.glyph_notice:
+            self.create_text(12, 50, text=self.glyph_notice, anchor="nw", fill=fg)
         if self.legend and min(width, height) > 100:
-            palette, low, high, unit = self.legend
-            for i in range(32):
-                y = 46 + i * (height - 99) / 32
-                color = palette[128 if low == high else 255 - i * 8]
-                self.create_rectangle(width - 55, y, width - 43, y + (height - 99) / 32 + 1,
-                                      fill="#" + color.hex(), outline="")
-            self.create_text(width - 60, 28, text=unit, anchor="nw", fill=fg)
-            self.create_text(width - 58, 46, text=f"{high:.4g}", anchor="ne", fill=fg)
-            self.create_text(width - 58, height - 53, text=f"{low:.4g}", anchor="se", fill=fg)
-        if self.bounds and min(width, height) > 100:
+            legend(self, style, *self.legend, fg, volume=True)
+        if self.bounds and style.axes and min(width, height) > 100:
             a, b = math.cos(self.angle), math.sin(self.angle)
             c, d = math.cos(self.elevation), math.sin(self.elevation)
             origin = width-59, height-59
@@ -534,9 +555,8 @@ class VolumeView(tk.Canvas):
                 end = origin[0]+32*(a*x+b*y), origin[1]-32*((-b*x+a*y)*d+z*c)
                 self.create_line(*origin, *end, fill=color, width=2, arrow="last")
                 self.create_text(end[0], end[1]-7, text=label, fill=color)
-        self.create_text(12, height - 9, text=("Prévia simplificada · " if not _draw and self.surface and len(self.surface.triangles) > 8000 else "") + "Arraste: girar  ·  Botão direito: mover  ·  Roda: zoom",
+        if not getattr(self, "exporting", False) and style.position != "Inferior":
+            self.create_text(12, height - 9, text=("Prévia simplificada · " if not _draw and self.surface and len(self.surface.triangles) > 8000 else "") + "Arraste: girar  ·  Botão direito: mover  ·  Roda: zoom",
                          anchor="sw", fill=fg)
         if active_gpu:
-            active_gpu.world_lines(((self.surface.outlines if self.wire else (),"#364b44",1),
-                                    (self.context_lines,"#678b72",1)))
             active_gpu.present()

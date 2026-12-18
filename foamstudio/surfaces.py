@@ -1,9 +1,11 @@
 """Closed triangulated surfaces for the geometry builder."""
 
 import math
+from functools import lru_cache
 from itertools import pairwise
 
 
+@lru_cache(maxsize=2048)
 def section(solid, count=48):
     if solid.kind == "polygon":
         return tuple(solid.rotate_xy((solid.x + x * solid.a, solid.y + y * solid.b)) for x, y in solid.vertices)

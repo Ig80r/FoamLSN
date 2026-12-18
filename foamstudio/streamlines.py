@@ -3,7 +3,9 @@
 import math
 from bisect import bisect_right
 from collections import defaultdict
+from functools import lru_cache
 
+from .stream_periodic import advance
 from .field_data import FittedMesh, Grid
 from .planar import cross, delta, edges, inside
 
@@ -48,24 +50,28 @@ def cell_locator(grid):
     return locate
 
 
-def velocity_sampler(grid, locate, vectors):
+def velocity_sampler(grid, locate, vectors, periodic_axes=()):
     if isinstance(grid, Grid):
         x_edges, y_edges, _ = grid.edges
         nx, ny, _ = grid.shape
         x_centers = tuple((a + b) / 2 for a, b in zip(x_edges, x_edges[1:]))
         y_centers = tuple((a + b) / 2 for a, b in zip(y_edges, y_edges[1:]))
 
-        def weights(centers, coordinate):
+        def weights(centers, coordinate, axis):
             i = bisect_right(centers, coordinate)
             if i == 0 or i == len(centers):
+                if axis in periodic_axes and len(centers) > 1:
+                    span = grid.high[axis]-grid.low[axis]
+                    t = (coordinate-centers[-1]+(span if i == 0 else 0))/(centers[0]+span-centers[-1])
+                    return ((len(centers)-1,1-t),(0,t))
                 return ((max(0, i - 1), 1.),)
             t = (coordinate - centers[i - 1]) / (centers[i] - centers[i - 1])
             return ((i - 1, 1 - t), (i, t))
 
         def bilinear(x, y, index):
             total = u = v = 0.
-            for i, wx in weights(x_centers, x):
-                for j, wy in weights(y_centers, y):
+            for i, wx in weights(x_centers, x, 0):
+                for j, wy in weights(y_centers, y, 1):
                     value = vectors[j * nx + i]
                     if value is not None:
                         weight = wx * wy
@@ -77,24 +83,33 @@ def velocity_sampler(grid, locate, vectors):
         interpolate = bilinear
     elif isinstance(grid, FittedMesh):
         totals = defaultdict(lambda: [0., 0., 0])
-        centers = []
         for polygon, (u, v, _) in zip(grid.polygons, vectors):
-            centers.append(tuple(sum(c) / len(c) for c in zip(*polygon)))
             for vertex in polygon:
                 summed = totals[vertex]
                 summed[0] += u
                 summed[1] += v
                 summed[2] += 1
-        nodal = {point: (u / count, v / count) for point, (u, v, count) in totals.items()}
-        fans = [
-            [(a, b, delta(a, c), delta(b, c), cross(delta(a, c), delta(b, c))) for a, b in edges(polygon)]
-            for polygon, c in zip(grid.polygons, centers)
-        ]
+        for values in totals.values():
+            values[0] /= values[2]
+            values[1] /= values[2]
+        nodal = totals
+
+        # Most cells of a large mesh never intersect a streamline.
+        @lru_cache(maxsize=16384)
+        def fan(index):
+            polygon = grid.polygons[index]
+            center = tuple(sum(c)/len(c) for c in zip(*polygon))
+            triangles = []
+            for a,b in edges(polygon):
+                first,second = delta(a,center),delta(b,center)
+                triangles.append((a,b,first,second,cross(first,second)))
+            return center,triangles
 
         def barycentric(x, y, index):
-            offset = delta((x, y), centers[index])
+            center, triangles = fan(index)
+            offset = delta((x, y), center)
             u, v, _ = vectors[index]
-            for a, b, first, second, determinant in fans[index]:
+            for a, b, first, second, determinant in triangles:
                 if not determinant:
                     continue
                 alpha = cross(offset, second) / determinant
@@ -119,7 +134,7 @@ def velocity_sampler(grid, locate, vectors):
     return sample
 
 
-def trace(bounds, locate, vectors, *, seeds=None, direction="both", max_length=None, sample=None):
+def trace(bounds, locate, vectors, *, seeds=None, direction="both", max_length=None, sample=None, planes=()):
     x0, y0, x1, y1 = bounds
     dx, dy = x1 - x0, y1 - y0
     spacing = min(dx, dy) / 110
@@ -143,6 +158,13 @@ def trace(bounds, locate, vectors, *, seeds=None, direction="both", max_length=N
 
     def follow(start, step):
         path = [start]
+        def stage(a, b):
+            heading = heading_at(a, b)
+            if heading is None and planes:
+                mapped, crossings = advance((x,y),(a,b),planes)
+                if crossings:
+                    return heading_at(*mapped)
+            return heading
         x, y = start
         sign = math.copysign(1., step)
         for i in range(limit):
@@ -150,18 +172,24 @@ def trace(bounds, locate, vectors, *, seeds=None, direction="both", max_length=N
             first = heading_at(x, y)
             if first is None:
                 break
-            second = heading_at(x + first[0] * step / 2, y + first[1] * step / 2)
+            second = stage(x + first[0] * step / 2, y + first[1] * step / 2)
             if second is None:
                 break
-            third = heading_at(x + second[0] * step / 2, y + second[1] * step / 2)
-            fourth = heading_at(x + third[0] * step, y + third[1] * step) if third else None
+            third = stage(x + second[0] * step / 2, y + second[1] * step / 2)
+            fourth = stage(x + third[0] * step, y + third[1] * step) if third else None
             if fourth is None:
                 break
             a, b = (origin + step * (p + 2 * q + 2 * r + s) / 6
                     for origin, p, q, r, s in zip((x, y), first, second, third, fourth))
+            if planes:
+                (a,b), crossings = advance((x,y),(a,b),planes)
+                for exit_point, entry in crossings:
+                    if path[-1] != exit_point:
+                        path.append(exit_point)
+                    path.extend((None,entry))
             if heading_at(a, b) is None:
                 break
-            if len(path) > 2 and math.dist((a, b), path[-2]) < spacing / 2:
+            if len(path) > 2 and path[-2] is not None and math.dist((a, b), path[-2]) < spacing / 2:
                 break
             if math.dist((a, b), start) < spacing / 2 and len(path) > 8:
                 path.append(start)
@@ -177,8 +205,14 @@ def trace(bounds, locate, vectors, *, seeds=None, direction="both", max_length=N
         forward = follow(start, spacing) if direction != "backward" else [start]
         closed = len(forward) > 1 and forward[-1] == start
         line = follow(start, -spacing)[:0:-1] + forward if direction != "forward" and not closed else forward
-        if len(line) > 1:
-            paths.append(_remove_collinear(line, spacing))
+        segment = []
+        for point in (*line,None):
+            if point is None:
+                if len(segment) > 1 and (len(segment)>2 or math.dist(*segment)>spacing*1e-7):
+                    paths.append(_remove_collinear(segment, spacing))
+                segment = []
+            elif not segment or math.dist(segment[-1],point)>spacing*1e-7:
+                segment.append(point)
     return paths
 
 

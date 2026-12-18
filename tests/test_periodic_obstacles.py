@@ -114,6 +114,34 @@ class PeriodicObstacleTests(unittest.TestCase):
             self.assertTrue(mesh)
             self.assertTrue(all(0<=v<=1 for triangle in mesh for p in triangle for v in p))
 
+    def test_fluid_loops_fast_path_matches_isolated_and_boundary_solids_and_caches(self):
+        boundary=Solid('circle','Boundary',.96,.5,.025,.12)
+        interior_circle=Solid('circle','InnerDisc',.4,.5,.025,.08)
+        interior_rect=Solid('rectangle','InnerPlate',.65,.3,.025,.12,.06,angle=15,edge_roles=('wall','slip','inlet','outlet'))
+        project=replace(periodic(boundary),solids=(boundary,interior_circle,interior_rect))
+        loops=fluid_loops(project)
+        self.assertIs(fluid_loops(project),loops)
+        expected_area=1.0-math.pi*.12**2-math.pi*.08**2-.12*.06
+        self.assertAlmostEqual(sum(area(loop) for loop,_ in loops),expected_area,delta=1e-3)
+        self.assertEqual(sum(1 for loop,_ in loops if area(loop)>0),1)
+        self.assertEqual(sum(1 for loop,_ in loops if area(loop)<0),2)
+        names={name for _,mapping in loops for name in mapping}
+        self.assertTrue({'solid_1','solid_2','solid_3_face_1','solid_3_face_2','solid_3_face_3','solid_3_face_4'}<=names)
+
+    def test_cells_near_walls_spatial_filter_handles_many_obstacles(self):
+        from foamstudio.local_refine import cells_near_walls
+        solids=tuple(Solid('circle',f'D{i}',.1+.2*(i%4),.15+.25*(i//4),.025,.04) for i in range(12))
+        project=Project('Many',Box(1,1,.05),Resolution(20,20,method='local',refine_band=.02),solids=solids)
+        dx,dy=1/20,1/20
+        cells=[(i*dx,j*dy,(i+1)*dx,(j+1)*dy) for j in range(20) for i in range(20)]
+        selected=cells_near_walls(project,cells)
+        self.assertTrue(selected)
+        single_hits=set()
+        for solid in solids:
+            single=replace(project,solids=(solid,))
+            single_hits.update(cells_near_walls(single,cells))
+        self.assertEqual(selected,sorted(single_hits))
+
 
 class PeriodicObstacleMouseTests(unittest.TestCase):
     def setUp(self):

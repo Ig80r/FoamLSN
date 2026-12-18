@@ -5,6 +5,8 @@ import math
 import re
 import shutil
 import tempfile
+import threading
+from collections import OrderedDict
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -407,10 +409,66 @@ def run_mesh(project_path: Path, project: Project, backend, emit, cancel, *, gms
     return case
 
 
+_REPORT_ENTRY_CACHE = OrderedDict()
+_REPORT_LOOKUP_CACHE = OrderedDict()
+_REPORT_CACHE_LOCK = threading.RLock()
+
+
+def _mesh_cache_key(project: Project):
+    types = tuple(PATCH_TYPES[role] for role in project.boundaries.active(project.geometry.planar))
+    return (
+        project.geometry,
+        project.mesh,
+        project.solids,
+        project.refinement_regions,
+        project.patch_pairs,
+        types,
+        project.profile,
+        json.dumps(project.external, sort_keys=True) if project.external is not None else None,
+        (project.parts, project.volume_roles) if project.mesh.method in ("gmsh3d", "snappy") else None,
+    )
+
+
+def _load_report_entry(report: Path):
+    stat = report.stat()
+    key = (str(report), stat.st_mtime_ns, stat.st_size)
+    with _REPORT_CACHE_LOCK:
+        cached = _REPORT_ENTRY_CACHE.get(key)
+        if cached is not None:
+            _REPORT_ENTRY_CACHE.move_to_end(key)
+            return cached
+    engine = json.loads((report.parent / "engine.json").read_text(encoding="utf-8"))
+    input_project = Project.load(report.parent / "input.json")
+    quality = json.loads(report.read_text(encoding="utf-8"))
+    entry = (engine["version"], input_project, quality)
+    with _REPORT_CACHE_LOCK:
+        _REPORT_ENTRY_CACHE[key] = entry
+        if len(_REPORT_ENTRY_CACHE) > 256:
+            _REPORT_ENTRY_CACHE.popitem(last=False)
+    return entry
+
+
 def latest_report(project_path: Path, project: Project, version: str) -> tuple[Path, dict] | None:
     runs = project_path.parent / f"{project_path.stem}-cases"
-    for report in sorted(runs.glob("*/quality.json"), reverse=True):
-        engine = json.loads((report.parent / "engine.json").read_text(encoding="utf-8"))
-        if engine["version"] == f"v{version}" and project.same_mesh(Project.load(report.parent / "input.json")):
-            return report.parent, json.loads(report.read_text(encoding="utf-8"))
-    return None
+    reports = sorted(runs.glob("*/quality.json"), reverse=True)
+    if not reports:
+        return None
+    stamp = tuple((report.parent.name, report.stat().st_mtime_ns) for report in reports)
+    lookup_key = (str(project_path), version, _mesh_cache_key(project), stamp)
+    with _REPORT_CACHE_LOCK:
+        cached = _REPORT_LOOKUP_CACHE.get(lookup_key)
+        if cached is not None or lookup_key in _REPORT_LOOKUP_CACHE:
+            _REPORT_LOOKUP_CACHE.move_to_end(lookup_key)
+            return cached
+    found = None
+    expected_version = f"v{version}"
+    for report in reports:
+        engine_version, input_project, quality = _load_report_entry(report)
+        if engine_version == expected_version and project.same_mesh(input_project):
+            found = (report.parent, quality)
+            break
+    with _REPORT_CACHE_LOCK:
+        _REPORT_LOOKUP_CACHE[lookup_key] = found
+        if len(_REPORT_LOOKUP_CACHE) > 64:
+            _REPORT_LOOKUP_CACHE.popitem(last=False)
+    return found

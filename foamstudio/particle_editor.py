@@ -6,6 +6,7 @@ from dataclasses import replace
 from itertools import product
 from tkinter import messagebox, ttk
 
+from .loading import read_data
 from .particle_insertion import insertion_plan
 from .project import DemSettings
 from .viewport import Viewport
@@ -351,7 +352,7 @@ class ParticleEditor(ttk.Frame):
         if mesh_path != self.mesh_key:
             self.mesh_key = mesh_path
             try:
-                self.mesh = VolumeMesh(mesh_path) if mesh_path else None
+                self.mesh = read_data(self, "Carregando malha de inserção", VolumeMesh, mesh_path) if mesh_path else None
             except (OSError, ValueError):
                 self.mesh = None
         g = project.geometry

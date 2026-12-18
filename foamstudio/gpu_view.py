@@ -5,6 +5,13 @@ import math
 import os
 import tkinter as tk
 from array import array
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Instances:
+    """(local triangles, world translation, object ID) for the geometry editor."""
+    rows: tuple
 
 
 class GPUUnavailable(RuntimeError):
@@ -48,12 +55,14 @@ class OpenGLView:
         self._closing=False
         self.visible=True
         self.rgb_cache={}
-        self.line_cache={};self.clip=None
-        self.scene_key=None;self.scene=None;self.normal_list=self.pick_list=self.font_list=0
+        self.line_cache={};self.line_id_cache={};self.clip=None
+        self.scene_key=None;self.surface=None;self.normal_list=self.pick_list=self.font_list=0
+        self._compiled_xyz=self._compiled_normals=None;self._compiled_tri_count=0
         # Tk can paint over the first swap as the native child becomes
         # visible. Request another frame after the map or paint event.
+        self._paint_job = None
         for sequence in ("<Map>", "<Expose>", "<Configure>"):
-            self.frame.bind(sequence, lambda _: owner.schedule())
+            self.frame.bind(sequence, self._surface_changed)
         self.frame.place(x=0,y=0,relwidth=1,relheight=1)
         self.frame.update_idletasks()
         try:
@@ -67,6 +76,21 @@ class OpenGLView:
                    "<ButtonPress-3>","<ButtonRelease-3>","<B3-Motion>","<Motion>","<MouseWheel>","<Leave>")
         for sequence in sequences:
             self.frame.bind(sequence,lambda event,s=sequence:self._forward(s,event))
+
+    def _surface_changed(self, event):
+        if self._closing:
+            return
+        self.owner.schedule()
+        # Tk can erase the newly mapped WGL child after the first swap.
+        # Coalesce expose bursts and repaint once after the native resize.
+        if self._paint_job is not None:
+            self.frame.after_cancel(self._paint_job)
+        self._paint_job = self.frame.after(48, self._paint_ready)
+
+    def _paint_ready(self):
+        self._paint_job = None
+        if not self._closing and self.frame.winfo_viewable():
+            self.owner.schedule()
 
     def _forward(self,sequence,event):
         values={"x":event.x,"y":event.y,"rootx":event.x_root,"rooty":event.y_root,"state":event.state}
@@ -97,6 +121,9 @@ class OpenGLView:
         signatures={
           "glGetString":(ct.c_char_p,[ct.c_uint]),"glEnable":(None,[ct.c_uint]),"glDisable":(None,[ct.c_uint]),
           "glViewport":(None,[ct.c_int]*4),"glClearColor":(None,[ct.c_float]*4),"glClear":(None,[ct.c_uint]),
+          "glBlendFunc":(None,[ct.c_uint,ct.c_uint]),
+          "glPushMatrix":(None,[]),"glPopMatrix":(None,[]),"glTranslated":(None,[ct.c_double]*3),
+          "glNormal3f":(None,[ct.c_float]*3),"glColor3ub":(None,[ct.c_ubyte]*3),
           "glMatrixMode":(None,[ct.c_uint]),"glLoadIdentity":(None,[]),"glOrtho":(None,[ct.c_double]*6),
           "glLoadMatrixd":(None,[ct.POINTER(ct.c_double)]),"glGenLists":(ct.c_uint,[ct.c_int]),
           "glDeleteLists":(None,[ct.c_uint,ct.c_int]),"glNewList":(None,[ct.c_uint,ct.c_uint]),
@@ -150,19 +177,106 @@ class OpenGLView:
             self.frame.place_forget()
             self.visible=False
 
-    def _compile(self,surface,colors):
-        key=(id(surface),colors)
+    def _shape_list(self, triangles):
+        tag = self.glGenLists(1)
+        self.glNewList(tag, 0x1300)
+        self.glBegin(0x0004)
+        for a, b, c in triangles:
+            x, y, z = b[0]-a[0], b[1]-a[1], b[2]-a[2]
+            u, v, w = c[0]-a[0], c[1]-a[1], c[2]-a[2]
+            nx, ny, nz = y*w-z*v, z*u-x*w, x*v-y*u
+            length = math.hypot(nx, ny, nz)
+            if length:
+                self.glNormal3f(nx/length, ny/length, nz/length)
+                self.glVertex3f(*a)
+                self.glVertex3f(*b)
+                self.glVertex3f(*c)
+        self.glEnd()
+        self.glEndList()
+        return tag
+
+    def _compile_instances(self, rows, colors):
+        # Retain local shapes across translations and selection changes. A clipped
+        # periodic image has its own triangles but still picks the original ID.
+        old = getattr(self, "_shape_lists", {})
+        current = {}
+        for triangles, _, _ in rows:
+            key = id(triangles)
+            if key not in current:
+                current[key] = old.get(key) or (triangles, self._shape_list(triangles))
+        for name in ("normal_list", "pick_list"):
+            tag = getattr(self, name)
+            if tag:
+                self.glDeleteLists(tag, 1)
+            tag = self.glGenLists(1) if rows else 0
+            setattr(self, name, tag)
+            if tag:
+                self.glNewList(tag, 0x1300)
+                for triangles, position, index in rows:
+                    if name == "pick_list":
+                        label = index + 1
+                        self.glColor3ub(label & 255, (label >> 8) & 255, (label >> 16) & 255)
+                    else:
+                        self.glColor3ub(*colors[index*3:index*3+3])
+                    self.glPushMatrix()
+                    self.glTranslated(*position)
+                    self.glCallList(current[id(triangles)][1])
+                    self.glPopMatrix()
+                self.glEndList()
+        for key in old.keys() - current.keys():
+            self.glDeleteLists(old[key][1], 1)
+        self._shape_lists = current
+
+    def _compile(self,surface,colors,vertex_rgb=None):
+        key=(id(surface),colors,vertex_rgb)
         if key==self.scene_key:return
+        prev_surface_id=self.scene_key[0] if self.scene_key is not None else None
         self.scene_key=key;self.surface=surface
+        if isinstance(surface, Instances):
+            self._compile_instances(surface.rows, colors)
+            return
+        if getattr(self, "_shape_lists", None):
+            for _, tag in self._shape_lists.values():
+                self.glDeleteLists(tag, 1)
+            self._shape_lists.clear()
+        # A planar preview can contain only edges. Its camera and line pass
+        # still run, but there are no triangle buffers or lists to compile.
+        if not surface.triangles:
+            for name in ("normal_list","pick_list"):
+                value=getattr(self,name)
+                if value:
+                    self.glDeleteLists(value, 1)
+                    setattr(self, name, 0)
+            self._compiled_xyz=self._compiled_normals=None
+            self._compiled_tri_count=0
+            return
+        if prev_surface_id==id(surface) and getattr(self,"_compiled_xyz",None) is not None and getattr(self,"pick_list",0):
+            if self.normal_list:
+                self.glDeleteLists(self.normal_list,1)
+                self.normal_list=0
+            rgb=bytearray()
+            if vertex_rgb is None:
+                for label in surface.labels:
+                    rgb.extend(colors[3*label:3*label+3]*3)
+            else:
+                for triangle in surface.triangles:
+                    for i in triangle:
+                        rgb.extend(vertex_rgb[3*i:3*i+3])
+            self.glEnableClientState(0x8074);self.glEnableClientState(0x8075);self.glEnableClientState(0x8076)
+            self.glVertexPointer(3,0x1406,0,self._compiled_xyz);self.glNormalPointer(0x1406,0,self._compiled_normals)
+            color_data=(ct.c_ubyte*len(rgb)).from_buffer(rgb)
+            self.glColorPointer(3,0x1401,0,color_data)
+            tag=self.glGenLists(1);self.normal_list=tag
+            self.glNewList(tag,0x1300)
+            self.glDrawArrays(0x0004,0,self._compiled_tri_count*3)
+            self.glEndList()
+            self.glDisableClientState(0x8074);self.glDisableClientState(0x8075);self.glDisableClientState(0x8076)
+            return
         for name in ("normal_list","pick_list"):
             value=getattr(self,name)
             if value:
                 self.glDeleteLists(value, 1)
                 setattr(self, name, 0)
-        # A planar preview can contain only edges. Its camera and line pass
-        # still run, but there are no triangle buffers or lists to compile.
-        if not surface.triangles:
-            return
         xyz=array("f");normals=array("f");rgb=bytearray();pick=bytearray()
         for triangle,label in zip(surface.triangles,surface.labels):
             a,b,c=(surface.points[i] for i in triangle)
@@ -173,9 +287,14 @@ class OpenGLView:
             shade=colors[3*label:3*label+3]
             identity=(label+1)&0xffffff
             code=bytes((identity&255,(identity>>8)&255,(identity>>16)&255))
-            for point in (a,b,c):xyz.extend(point);normals.extend(n);rgb.extend(shade);pick.extend(code)
+            for i,point in zip(triangle,(a,b,c)):
+                xyz.extend(point)
+                normals.extend(n)
+                rgb.extend(shade if vertex_rgb is None else vertex_rgb[3*i:3*i+3])
+                pick.extend(code)
         positions=(ct.c_float*len(xyz)).from_buffer(xyz)
         directions=(ct.c_float*len(normals)).from_buffer(normals)
+        self._compiled_xyz=positions;self._compiled_normals=directions;self._compiled_tri_count=len(surface.triangles)
         self.glEnableClientState(0x8074);self.glEnableClientState(0x8075);self.glEnableClientState(0x8076)
         self.glVertexPointer(3,0x1406,0,positions);self.glNormalPointer(0x1406,0,directions)
         for name,values in (("normal_list",rgb),("pick_list",pick)):
@@ -202,9 +321,9 @@ class OpenGLView:
                 -(b*c*cx-a*c*cy+d*cz)*scale,1)
         self.glLoadMatrixd((ct.c_double*16)(*matrix))
 
-    def render(self,surface,colors,width,height,bounds,angle,elevation,scale,offset,background,wire=False,shaded=True,clip=None):
+    def render(self,surface,colors,width,height,bounds,angle,elevation,scale,offset,background,wire=False,shaded=True,clip=None,vertex_rgb=None):
         if not self.make_current(self.dc,self.context):raise GPUUnavailable("O contexto OpenGL foi perdido.")
-        self.show();self._compile(surface,colors)
+        self.show();self._compile(surface,colors,vertex_rgb)
         self.scene=(surface,colors,width,height,bounds,angle,elevation,scale,offset,background,wire,shaded)
         self.clip=clip
         self.glDisable(0x0c11);self.glDepthMask(1)
@@ -227,25 +346,46 @@ class OpenGLView:
     def world_lines(self,layers):
         """Draw retained world-space edges against the opaque scene depth buffer."""
         self.glEnable(0x0b71);self.glDisable(0x0b50);self.glDepthMask(0)
+        if isinstance(layers, tuple) and layers is getattr(self, "_last_layers", None):
+            for paths,color,width in layers:
+                entry = self.line_id_cache.get((id(paths),color,width))
+                if entry:
+                    self._color(color)
+                    self.glLineWidth(width)
+                    self.glCallList(entry[2])
+            self.glDepthMask(1)
+            return
+        self._last_layers = layers if isinstance(layers, tuple) else None
         retained={}
+        id_cache=getattr(self,"line_id_cache",None)
+        if id_cache is None:
+            id_cache=self.line_id_cache={}
+        retained_ids={}
         for paths,color,width in layers:
             if not paths:continue
-            key=(id(paths),color,width)
-            cached=self.line_cache.get(key)
-            if cached is None:
-                xyz=array("f",(v for path in paths for a,b in zip(path,path[1:]) for p in (a,b) for v in p))
-                if not xyz:continue
-                vertices=(ct.c_float*len(xyz)).from_buffer(xyz)
-                tag=self.glGenLists(1)
-                self.glEnableClientState(0x8074);self.glVertexPointer(3,0x1406,0,vertices)
-                self.glNewList(tag,0x1300);self.glDrawArrays(0x0001,0,len(xyz)//3);self.glEndList()
-                self.glDisableClientState(0x8074)
-                cached=(paths,tag)
-            retained[key]=cached
-            self._color(color);self.glLineWidth(width);self.glCallList(cached[1])
-        for key,(_,tag) in self.line_cache.items():
+            id_key=(id(paths),color,width)
+            cached=id_cache.get(id_key)
+            if cached is not None and cached[0] is paths:
+                content_key,tag=cached[1],cached[2]
+            else:
+                content_key=(paths if isinstance(paths,tuple) else tuple(paths),color,width)
+                previous = self.line_cache.get(content_key)
+                tag = previous[1] if previous else None
+                if tag is None:
+                    xyz=array("f",(v for path in paths for a,b in zip(path,path[1:]) for p in (a,b) for v in p))
+                    if not xyz:continue
+                    vertices=(ct.c_float*len(xyz)).from_buffer(xyz)
+                    tag=self.glGenLists(1)
+                    self.glEnableClientState(0x8074);self.glVertexPointer(3,0x1406,0,vertices)
+                    self.glNewList(tag,0x1300);self.glDrawArrays(0x0001,0,len(xyz)//3);self.glEndList()
+                    self.glDisableClientState(0x8074)
+            retained[content_key]=(paths, tag)
+            retained_ids[id_key]=(paths,content_key,tag)
+            self._color(color);self.glLineWidth(width);self.glCallList(tag)
+        for key, (_, tag) in self.line_cache.items():
             if key not in retained:self.glDeleteLists(tag,1)
         self.line_cache=retained
+        self.line_id_cache=retained_ids
         self.glDepthMask(1)
 
     def pick(self,x,y):
@@ -265,6 +405,57 @@ class OpenGLView:
         # Restore the normal back-buffer; picking never swaps an ID image onscreen.
         self.owner.schedule()
         return index
+
+    def draw_arrows(self, vertices, colors, outlines, line_width=None):
+        """One screen-space submission instead of a Tk item per shaft and head."""
+        width, height = self.owner.winfo_width(), self.owner.winfo_height()
+        self.glDisable(0x0c11)
+        self.glDisable(0x0b71)
+        self.glDisable(0x0b50)
+        self.glMatrixMode(0x1701)
+        self.glLoadIdentity()
+        self.glOrtho(0,width,height,0,-1,1)
+        self.glMatrixMode(0x1700)
+        self.glLoadIdentity()
+        coords = (ct.c_float*len(vertices)).from_buffer(vertices)
+        rgb = (ct.c_ubyte*len(colors)).from_buffer(colors)
+        self.glEnableClientState(0x8074)
+        self.glEnableClientState(0x8076)
+        self.glVertexPointer(2,0x1406,0,coords)
+        if outlines:
+            # Distinguish glyphs colored by the scalar displayed directly underneath.
+            border = (ct.c_ubyte*len(outlines)).from_buffer(outlines)
+            self.glColorPointer(3,0x1401,0,border)
+            for x,y in ((1,0),(-1,0),(0,1),(0,-1)):
+                self.glLoadIdentity()
+                self.glTranslated(x,y,0)
+                self.glDrawArrays(0x0004,0,len(vertices)//2)
+            self.glLoadIdentity()
+        if self.clip is not None:
+            # Planar fluid fragments have depth ~0.5, holes retain clear depth 1.
+            self.glEnable(0x0b71)
+            self.glDepthMask(0)
+            self.glDepthFunc(0x0204)
+            self.glTranslated(0,0,-.5)
+        if line_width:
+            self.glEnable(0x0be2)
+            self.glBlendFunc(0x0302,0x0303)
+            self.glEnable(0x0b20)
+            self.glLineWidth(line_width)
+            self.glColorPointer(4,0x1401,0,rgb)
+            self.glDrawArrays(0x0001,0,len(vertices)//2)
+            self.glDisable(0x0b20)
+            self.glDisable(0x0be2)
+            self.glLineWidth(1)
+        else:
+            self.glColorPointer(3,0x1401,0,rgb)
+            self.glDrawArrays(0x0004,0,len(vertices)//2)
+        if self.clip is not None:
+            self.glDepthFunc(0x0203)
+            self.glDepthMask(1)
+            self.glDisable(0x0b71)
+        self.glDisableClientState(0x8076)
+        self.glDisableClientState(0x8074)
 
     def present(self):
         """Replay only the small Tk HUD/handle overlay; mesh stays on GPU."""
@@ -310,6 +501,13 @@ class OpenGLView:
                     self._color(outline);self.glBegin(0x0002)
                     for x,y in points:self.glVertex2f(x,height-y)
                     self.glEnd()
+        if getattr(self.owner, "exporting", False):
+            pixels = ct.create_string_buffer(width*height*3)
+            self.glReadBuffer(0x0405)
+            self.glPixelStorei(0x0d05, 1)
+            self.glReadPixels(0, 0, width, height, 0x1907, 0x1401, pixels)
+            stride = width*3
+            self.owner.export_rgb = b"".join(pixels[i:i+stride] for i in range(len(pixels)-stride,-1,-stride))
         self.swap(self.dc)
 
     def _rgb(self,value):
@@ -323,6 +521,9 @@ class OpenGLView:
     def close(self):
         if self._closing:return
         self._closing=True
+        if self._paint_job is not None:
+            self.frame.after_cancel(self._paint_job)
+            self._paint_job = None
         if self.context:
             self.make_current(None,None);self.delete_context(self.context);self.context=None
         if self.dc:

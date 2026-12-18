@@ -10,10 +10,11 @@ import subprocess
 import sys
 import threading
 import tkinter as tk
+from .loading import read_data, Loading
 from .flow_models import FLOW_CATALOG, availability
 from .flow_model_ui import FlowModelPicker,show_model_help
 from .case_fields import CaseFields
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -46,6 +47,7 @@ from .geometry_script import INSERTION_TEMPLATE, PARTICLE_TEMPLATE, TEMPLATE, ru
 from .mesh import latest_report, run_mesh
 from .mesh_inspection import obstacle_boundaries, outer_patches
 from .periodic import translated_pair
+from .periodic_geometry import box_axes, canonical_solid, validate_solid
 from .paths import PathDraft, flatten
 from .project import (ADAPTIVE_METHODS, BODY_FITTED_ADAPTIVE_METHODS, FLOW_MODELS, GMSH_ALGORITHMS, MESH_METHODS,
                       RECONSTRUCTION_MODES, Box, DemSettings, Flow, Project, Resolution, RefinementRegion,
@@ -96,6 +98,29 @@ def set_windows_window_icon(root, path):
 
     root.bind("<Map>", apply, add="+")
     root.bind("<Destroy>", release, add="+")
+
+
+def _geometry_context(asset, workspace, cad_mesh):
+    data=base64.b64decode(asset['data'])
+    if is_msh22(data):
+        from collections import Counter
+        from .gmsh_import import read_msh,mesh_parts
+        with TemporaryDirectory(dir=workspace,prefix='.foamstudio-contour-') as folder:
+            path=Path(folder)/'source.msh';path.write_bytes(data)
+            points,cells,_=mesh_parts(read_msh(path,asset['scale']),2)
+        counts=Counter(tuple(sorted((a,b))) for _,vertices in cells for a,b in zip(vertices,vertices[1:]+vertices[:1]))
+        edges=tuple(((*points[a][:2],0),(*points[b][:2],0)) for (a,b),count in counts.items() if count==1)
+        bounds=(min(p[0] for p in points),min(p[1] for p in points),max(p[0] for p in points),max(p[1] for p in points))
+        return edges, bounds
+    elif cad_mesh:
+        mesh=cad_mesh;edges=set()
+        for span in mesh.patches.values():
+            for face in (mesh.faces[i] for i in span):
+                if max(mesh.points[i][2] for i in face)-min(mesh.points[i][2] for i in face)<1e-10:continue
+                for a,b in zip(face,face[1:]+face[:1]):edges.add(tuple(sorted((mesh.points[a],mesh.points[b]))))
+        edges=tuple(edges)
+        bounds=(*mesh.low[:2],*mesh.high[:2])
+        return edges, bounds
 
 
 class Studio(GeometryUndo):
@@ -272,9 +297,10 @@ class Studio(GeometryUndo):
 
         footer = ttk.Frame(self.root, padding=(20, 6), style="Header.TFrame")
         footer.pack(fill="x", side="bottom", before=self.mode_pages)
-        ttk.Label(footer, textvariable=self.status, style="Status.TLabel").pack(side="left")
         self.progress = ttk.Progressbar(footer, mode="indeterminate", length=120)
         self.progress.pack(side="right")
+        self.loading = Loading(footer, self.progress)
+        ttk.Label(footer, textvariable=self.status, style="Status.TLabel").pack(side="left")
         self._show_report(None)
         self._show_solution(None)
         self._switch_mode("home")
@@ -665,13 +691,13 @@ class Studio(GeometryUndo):
         obstacle_patches = {patch for _, names in self.mesh_obstacles for patch in names}
         if cut:
             self._mesh_cut_label(self.mesh_cut.get())
-            self.mesh_volume.surface = data.slice("XYZ".index(mode[-1]), self.mesh_cut.get())
+            self.mesh_volume.surface = read_data(self.root, "Preparando corte", data.slice, "XYZ".index(mode[-1]), self.mesh_cut.get())
             self.mesh_volume.colors = bytes.fromhex("83bd94") * data.count
             count = len(set(self.mesh_volume.surface.labels))
             self.mesh_volume.caption = f"{count:,} células no corte · vazios ficam abertos"
         else:
             names = obstacle_patches if mode == "Só obstáculos" else None
-            self.mesh_volume.surface = data.surface(patch_colors=True, only=names)
+            self.mesh_volume.surface = read_data(self.root, "Preparando superfície", data.surface, patch_colors=True, only=names)
             self.mesh_volume.colors = b"".join(bytes.fromhex("eda56b" if name in obstacle_patches else "83bd94")
                                                for name in data.patches)
             self.mesh_volume.caption = (f"{len(obstacle_patches)} patches de obstáculos encontrados"
@@ -929,6 +955,15 @@ class Studio(GeometryUndo):
                 button.configure(style="Selected.Rail.TButton" if pane == selected else "Rail.TButton")
         if self.tabs.select() == str(self.results):
             self.field_viewer.load()
+        self.root.after_idle(self._paint_stage)
+
+    def _paint_stage(self):
+        # Only draw the final visible page, after Notebook has mapped its children.
+        for view in (self.viewport, self.mesh_viewport, self.boundary_view, self.mesh_volume,
+                     self.cad_boundary_view, self.import_geometry_view, self.field_viewer.volume,
+                     self.field_viewer.canvas):
+            if view.winfo_viewable():
+                view.schedule()
 
     def _field(self, parent, key, label, choices=None, label_width=15, choice_width=14):
         row = ttk.Frame(parent)
@@ -981,12 +1016,12 @@ class Studio(GeometryUndo):
         self.viewport.redraw()
         self.mesh_viewport.project = scene
         self.boundary_view.project = scene
-        self.boundary_view.redraw()
+        self.boundary_view.schedule()
         report = self._load_report(project) if project else None
         self._show_report(report)
         self.insertion_panel.set_project(scene if self.mode == "cfdem" else None, report[0] if report else None)
         try:
-            simulation_project = self._input() if project else None
+            simulation_project = self._input(base=project) if project else None
         except ValueError:
             simulation_project = None
         self._show_solution(self._load_solution(simulation_project))
@@ -998,25 +1033,11 @@ class Studio(GeometryUndo):
         asset=project.external
         key=(asset['data'],asset['scale'])
         if getattr(self,'_geometry_context_key',None)!=key:
-            data=base64.b64decode(asset['data'])
-            if is_msh22(data):
-                from collections import Counter
-                from .gmsh_import import read_msh,mesh_parts
-                with TemporaryDirectory(dir=self.workspace,prefix='.foamstudio-contour-') as folder:
-                    path=Path(folder)/'source.msh';path.write_bytes(data)
-                    points,cells,_=mesh_parts(read_msh(path,asset['scale']),2)
-                counts=Counter(tuple(sorted((a,b))) for _,vertices in cells for a,b in zip(vertices,vertices[1:]+vertices[:1]))
-                self._geometry_context_edges=tuple(((*points[a][:2],0),(*points[b][:2],0)) for (a,b),count in counts.items() if count==1)
-                self._geometry_context_bounds=(min(p[0] for p in points),min(p[1] for p in points),max(p[0] for p in points),max(p[1] for p in points))
-                self._geometry_context_key=key
-            elif self.cad_mesh:
-                mesh=self.cad_mesh;edges=set()
-                for span in mesh.patches.values():
-                    for face in (mesh.faces[i] for i in span):
-                        if max(mesh.points[i][2] for i in face)-min(mesh.points[i][2] for i in face)<1e-10:continue
-                        for a,b in zip(face,face[1:]+face[:1]):edges.add(tuple(sorted((mesh.points[a],mesh.points[b]))))
-                self._geometry_context_edges=tuple(edges)
-                self._geometry_context_bounds=(*mesh.low[:2],*mesh.high[:2]);self._geometry_context_key=key
+            context = read_data(self.root, "Preparando contornos", _geometry_context,
+                                asset, self.workspace, self.cad_mesh)
+            if context is not None:
+                self._geometry_context_edges, self._geometry_context_bounds = context
+                self._geometry_context_key = key
         if getattr(self,'_geometry_context_key',None)==key:
             self.viewport.context_edges=self._geometry_context_edges
             self.viewport.scene_bounds=self._geometry_context_bounds
@@ -1338,10 +1359,10 @@ class Studio(GeometryUndo):
     def _select_solid(self, _event=None):
         if self.solid_list.curselection():
             self.region_list.selection_clear(0,'end')
-        self._set_project_controls()
+        self._selection_controls()
         region=self._selected_region()
         self.viewport.selected_solid = len(self.solids)+region if region is not None else self._selected_solid()
-        self.viewport.redraw()
+        self.viewport.schedule()
 
     def _pick_solid(self, index):
         if index is not None and index>=len(self.solids):
@@ -1357,6 +1378,17 @@ class Studio(GeometryUndo):
         self._select_solid()
 
     def _finish_solid_drag(self):
+        if self.viewport.project is not None:
+            try:
+                self.viewport.project = replace(
+                    self.viewport.project,
+                    solids=self.solids,
+                    refinement_regions=self.refinement_regions,
+                )
+                self.solids = self.viewport.project.solids
+                self.refinement_regions = self.viewport.project.refinement_regions
+            except ValueError as error:
+                self.geometry_error.set(str(error))
         if self._drag_before is not None:
             self.undo_history.record(self._drag_before,self._capture_undo())
             self._drag_before=None
@@ -1369,17 +1401,28 @@ class Studio(GeometryUndo):
             self._show_solids(selected)
 
     def _transform_solid(self, index, candidate):
+        project = self.viewport.project
         try:
             if index>=len(self.solids):
                 region=index-len(self.solids)
-                regions=tuple(replace(row,shape=candidate) if i==region else row for i,row in enumerate(self.refinement_regions))
-                updated=replace(self.viewport.project,refinement_regions=regions)
+                row=replace(self.refinement_regions[region],shape=candidate)
+                if project.external is None:
+                    row.shape.check_domain(project.geometry)
+                regions=(*self.refinement_regions[:region],row,*self.refinement_regions[region+1:])
                 solids=self.solids
             else:
+                candidate = canonical_solid(project, candidate)
+                validate_solid(project, candidate)
+                if project.mesh.method == "ogrid" and any(box_axes(project)):
+                    limits = (project.geometry.length, project.geometry.height, project.geometry.depth)
+                    if any(active and (lo <= 0 or hi >= limit) for lo, hi, limit, active in
+                           zip(*candidate.bounds(project.geometry), limits, box_axes(project))):
+                        raise ValueError("Para um obstáculo atravessando uma fronteira periódica, use Gmsh ou malha cartesiana. O-grid requer o obstáculo inteiro no interior.")
                 solids = (*self.solids[:index], candidate, *self.solids[index + 1:])
                 regions=self.refinement_regions
-                updated = replace(self.viewport.project, solids=solids)
-                solids = updated.solids
+            updated = copy(project)
+            object.__setattr__(updated, "solids", solids)
+            object.__setattr__(updated, "refinement_regions", regions)
         except ValueError as error:
             self.geometry_error.set(str(error))
             return
@@ -1411,7 +1454,7 @@ class Studio(GeometryUndo):
         if selected is not None:
             self.solid_list.selection_clear(0,'end')
             self.viewport.selected_solid=len(self.solids)+selected
-        self._set_project_controls()
+        self._selection_controls()
         self.viewport.schedule()
 
     def _show_regions(self,selected=None):
@@ -1635,7 +1678,7 @@ class Studio(GeometryUndo):
         dialog.bind("<Return>", lambda _: apply())
         dialog.bind("<Escape>", lambda _: dialog.destroy())
 
-    def _input(self, mesh_only=False, *, solids=None):
+    def _input(self, mesh_only=False, *, solids=None, base=None):
         fields = {key: var.get().strip() for key, (var, _) in self.form.items()}
         planar = fields["mode"] == "2D"
         choice = self._option("method", MESH_METHODS, "uniform")
@@ -1658,24 +1701,27 @@ class Studio(GeometryUndo):
             return float(fields[key].replace(",", "."))
 
         try:
-            geometry = Box(*(number(key) for key in ("length", "height", "depth")), planar)
-            mesh = Resolution(int(fields["nx"]), int(fields["ny"]), 1 if planar else int(fields["nz"]),
-                              method=method, gx=number("gx") if method == "graded" else 1.0,
-                              gy=number("gy") if method == "graded" else 1.0,
-                              gz=number("gz") if method == "graded" and not planar else 1.0,
-                              refinement=int(fields["refinement"]) if method in ("local", "snappy", "snappy2d") else 1,
-                              refine_band=number("refine_band") if method in ("local", "snappy2d", "gmsh") or remesh else 0.025,
-                              radial_cells=int(fields["radial_cells"]) if method == "ogrid" else 16,
-                              radial_grading=number("radial_grading") if method == "ogrid" else 3.0,
-                              gmsh_algorithm=self._option("gmsh_algorithm", {key: value[0] for key, value
-                                                                             in GMSH_ALGORITHMS.items()}, "delaunay")
-                              if method == "gmsh" or remesh else "delaunay",
-                              gmsh_size=number("gmsh_size") if method in ("gmsh", "gmsh3d", "external") else 0.0,
-                              gmsh_wall_size=number("gmsh_wall_size") if method in ("gmsh", "gmsh3d") or remesh else 0.0,
-                              gmsh_quads=(method == "gmsh" or remesh) and self.gmsh_quads.get(),remesh_import=remesh,
-                              refine_obstacles=self.refine_obstacles.get(),refine_outer_walls=planar and self.refine_outer_walls.get(),
-                              outer_wall_size=number('outer_wall_size') if planar and self.refine_outer_walls.get() else 0,
-                              outer_wall_band=number('outer_wall_band') if planar and self.refine_outer_walls.get() else .025)
+            if base is None:
+                geometry = Box(*(number(key) for key in ("length", "height", "depth")), planar)
+                mesh = Resolution(int(fields["nx"]), int(fields["ny"]), 1 if planar else int(fields["nz"]),
+                                  method=method, gx=number("gx") if method == "graded" else 1.0,
+                                  gy=number("gy") if method == "graded" else 1.0,
+                                  gz=number("gz") if method == "graded" and not planar else 1.0,
+                                  refinement=int(fields["refinement"]) if method in ("local", "snappy", "snappy2d") else 1,
+                                  refine_band=number("refine_band") if method in ("local", "snappy2d", "gmsh") or remesh else 0.025,
+                                  radial_cells=int(fields["radial_cells"]) if method == "ogrid" else 16,
+                                  radial_grading=number("radial_grading") if method == "ogrid" else 3.0,
+                                  gmsh_algorithm=self._option("gmsh_algorithm", {key: value[0] for key, value
+                                                                                 in GMSH_ALGORITHMS.items()}, "delaunay")
+                                  if method == "gmsh" or remesh else "delaunay",
+                                  gmsh_size=number("gmsh_size") if method in ("gmsh", "gmsh3d", "external") else 0.0,
+                                  gmsh_wall_size=number("gmsh_wall_size") if method in ("gmsh", "gmsh3d") or remesh else 0.0,
+                                  gmsh_quads=(method == "gmsh" or remesh) and self.gmsh_quads.get(),remesh_import=remesh,
+                                  refine_obstacles=self.refine_obstacles.get(),refine_outer_walls=planar and self.refine_outer_walls.get(),
+                                  outer_wall_size=number('outer_wall_size') if planar and self.refine_outer_walls.get() else 0,
+                                  outer_wall_band=number('outer_wall_band') if planar and self.refine_outer_walls.get() else .025)
+            else:
+                geometry, mesh = base.geometry, base.mesh
             reconstruction = self._option("reconstruction", RECONSTRUCTION_MODES, "all")
             cores = None if mesh_only else int(fields["cores"])
             flow = self.saved_flow if mesh_only else Flow(
@@ -1713,6 +1759,16 @@ class Studio(GeometryUndo):
             if str(error).startswith(("could not convert", "invalid literal")):
                 raise ValueError("Preencha os valores numéricos e use inteiros para células e iterações.") from error
             raise
+        if base is not None and solids is None:
+            if geometry.planar and flow.model.three_dimensional:
+                raise ValueError(f'{flow.model.name} requer geometria 3D e regime transiente; não use uma lâmina 2D.')
+            if flow.adaptive and not geometry.planar:
+                raise ValueError("A malha adaptativa deste fluxo requer uma geometria 2D.")
+            if flow.adaptive and mesh.method not in ADAPTIVE_METHODS:
+                raise ValueError("A adaptação requer Gmsh 2D, seção snappyHexMesh 2D ou malha cartesiana.")
+            reused = copy(base)
+            object.__setattr__(reused, "flow", flow)
+            return reused
         return Project(fields["name"], geometry, mesh, flow, self.solids if solids is None else solids, self.boundary_roles, self.profile,
                        self.parts, self.volume_roles, self.external, self.patch_pairs, self.dem_settings,
                        self.gravity_panel.read(),self.refinement_regions)
@@ -1728,6 +1784,20 @@ class Studio(GeometryUndo):
             row.pack(fill="x", pady=3, **options)
         elif not visible and row.winfo_manager():
             row.pack_forget()
+
+    def _selection_controls(self):
+        is_open, busy = self.path is not None, self.worker is not None
+        planar = self.form["mode"][0].get() != "3D"
+        region_state = "normal" if is_open and planar and not busy else "disabled"
+        selected_region=self._selected_region() is not None
+        for button in (self.edit_region_button,self.remove_region_button):
+            button.configure(state='normal' if region_state=='normal' and selected_region else 'disabled')
+        state = "normal" if is_open and not busy and self._selected_solid() is not None else "disabled"
+        self.edit_solid_button.configure(state=state)
+        self.remove_solid_button.configure(state=state)
+        for entry in ("Editar sólido selecionado…", "Remover sólido selecionado"):
+            self.menus["Editar"].entryconfigure(entry, state=self.edit_solid_button.cget("state"))
+        self.menus["Editar"].entryconfigure("Girar objeto 2D…", state=self.edit_solid_button.cget("state") if planar else "disabled")
 
     def _set_project_controls(self):
         is_open, busy = self.path is not None, self.worker is not None
@@ -1784,12 +1854,7 @@ class Studio(GeometryUndo):
         region_state='normal' if is_open and planar and not busy else 'disabled'
         self.add_region_button.configure(state=region_state)
         self.region_picker.configure(state='readonly' if region_state=='normal' else 'disabled')
-        selected_region=self._selected_region() is not None
-        for button in (self.edit_region_button,self.remove_region_button):
-            button.configure(state='normal' if region_state=='normal' and selected_region else 'disabled')
-        state = "normal" if is_open and not busy and self._selected_solid() is not None else "disabled"
-        self.edit_solid_button.configure(state=state)
-        self.remove_solid_button.configure(state=state)
+        self._selection_controls()
         self.viewport.manipulation_enabled = is_open and (not imported or bool(self.refinement_regions)) and not busy and not self._uses_assembly()
         self.solid_help.configure(text=
             self._path_help() if self.draw_mode else
@@ -1929,9 +1994,6 @@ class Studio(GeometryUndo):
         for entry in ("Salvar", "Salvar projeto ZIP…", "Exportar geometria / malha…"):
             self.menus["Arquivo"].entryconfigure(entry, state=project_state)
         self.menus["Scripts"].entryconfigure("Executar script de geometria…", state="disabled" if imported else project_state)
-        for entry in ("Editar sólido selecionado…", "Remover sólido selecionado"):
-            self.menus["Editar"].entryconfigure(entry, state=self.edit_solid_button.cget("state"))
-        self.menus["Editar"].entryconfigure("Girar objeto 2D…", state=self.edit_solid_button.cget("state") if planar else "disabled")
         self.menus["Editar"].entryconfigure("Condições de contorno…", state=project_state)
         self._set_export_state()
         self.generate_button.configure(state="normal" if is_open and not busy else "disabled")
@@ -1998,13 +2060,13 @@ class Studio(GeometryUndo):
             self.mesh_volume_data = None
             if mesh:
                 try:
-                    data = VolumeMesh(mesh)
+                    data = read_data(self.root, "Carregando malha 3D", VolumeMesh, mesh)
                     self.mesh_volume_data = data
                     self.mesh_volume.bounds = data.low, data.high
                     self.mesh_volume.wire = self.mesh_edges.get()
                     manifest = case / "snappy_obstacles.json"
                     names = json.loads(manifest.read_text(encoding="utf-8")) if manifest.is_file() else None
-                    original = Project.load(case / "input.json")
+                    original = read_data(self.root, "Carregando geometria", Project.load, case / "input.json")
                     self.mesh_obstacles = obstacle_boundaries(data, original, names)
                     self.mesh_obstacle_summary.set("\n".join(
                         f"{name}: {sum(len(data.patches[p]) for p in found):,} faces ({', '.join(found)})"
@@ -2032,7 +2094,7 @@ class Studio(GeometryUndo):
             if getattr(view, "source", None) != src:
                 view.source = src
                 view.bounds = self.cad_mesh.low, self.cad_mesh.high
-                view.surface = self.cad_mesh.surface(patch_colors=True)
+                view.surface = read_data(self.root, "Preparando superfície", self.cad_mesh.surface, patch_colors=True)
                 view.colors = bytes.fromhex("82bd91") * len(self.cad_mesh.patches)
                 view.caption = project.external["name"]
                 view.orient("Iso" if volume else "XY")
@@ -2103,7 +2165,7 @@ class Studio(GeometryUndo):
             if key not in self._physics_surface_cache:
                 if len(self._physics_surface_cache) >= 6:
                     self._physics_surface_cache.clear()
-                self._physics_surface_cache[key] = data.surface(patch_colors=True,only=visible)
+                self._physics_surface_cache[key] = read_data(self.root, "Preparando fronteiras", data.surface, patch_colors=True,only=visible)
             self.cad_boundary_view.surface = self._physics_surface_cache[key]
         self.cad_boundary_view.bounds = data.low,data.high
         lines=[]
@@ -2234,8 +2296,8 @@ class Studio(GeometryUndo):
             self.run_tolerance = self.run_courant = None
             if item:
                 try:
-                    flow = Project.load(self.solution_case / "input.json").flow
-                    self.solver_history = load_solver_history(self.solution_case, flow)
+                    flow = read_data(self.root, "Carregando configuração", Project.load, self.solution_case / "input.json").flow
+                    self.solver_history = read_data(self.root, "Lendo histórico do solver", load_solver_history, self.solution_case, flow)
                     self.residual_plot.transient = flow.transient
                     self.run_tolerance = None if flow.transient else flow.tolerance
                     self.run_courant = flow.max_courant if flow.courant_controlled else None
@@ -2286,16 +2348,16 @@ class Studio(GeometryUndo):
             _, result = item
             cfd = self.solution_case
             if previous != self.coupled_result or self.field_viewer.case != cfd:
-                times = CaseFields(cfd).times
+                times = read_data(self.root, "Buscando instantes", CaseFields, cfd).times
                 selected_reconstruction = result.get("reconstruction_mode") in ("latest", "sample")
                 if selected_reconstruction:
                     times = [time for time in times if float(time) > 0]
                 try:
-                    self.dem_trajectory = particle_trajectory(self.coupled_result, times, result.get("dem_dt_s"))
+                    self.dem_trajectory = read_data(self.root, "Lendo trajetórias DEM", particle_trajectory, self.coupled_result, times, result.get("dem_dt_s"))
                 except (OSError, ValueError) as error:
                     self.dem_trajectory = {}
                     self._put(self.console, f"Trajetórias DEM indisponíveis: {error}\n")
-                positions = particle_positions(cfd, [time for time in times if time not in self.dem_trajectory])
+                positions = read_data(self.root, "Carregando partículas", particle_positions, cfd, [time for time in times if time not in self.dem_trajectory])
                 positions.update({time: tuple(point.position for point in points)
                                   for time, points in self.dem_trajectory.items()})
                 if result.get("initial_positions_m") and "0" in times:
@@ -2304,7 +2366,7 @@ class Studio(GeometryUndo):
                 planar = result.get("planar")
                 if planar is None:
                     model = self.coupled_result / "input.json"
-                    planar = model.is_file() and Project.load(model).geometry.planar
+                    planar = model.is_file() and read_data(self.root, "Carregando geometria", Project.load, model).geometry.planar
                 self.field_viewer.set_case(cfd, result["cfd_output"], native_volume=not planar, native_planar=planar,
                                            markers=positions, marker_radius=diameter / 2,
                                            skip_initial=selected_reconstruction)
@@ -2599,15 +2661,15 @@ class Studio(GeometryUndo):
         if project and self.mesh_approved:
             try:
                 if self.mode == "cfdem":
-                    return latest_coupled_result(self.case, project)
-                return latest_simulation(self.case, project)
+                    return read_data(self.root, "Buscando resultados CFD–DEM", latest_coupled_result, self.case, project)
+                return read_data(self.root, "Buscando resultados", latest_simulation, self.case, project)
             except (OSError, ValueError) as error:
                 self._put(self.console, f"Resultado indisponível: {error}\n")
         return None
 
     def _load_report(self, project):
         try:
-            return latest_report(self.path, project, self.backend.version)
+            return read_data(self.root, "Buscando malha", latest_report, self.path, project, self.backend.version)
         except (OSError, ValueError) as error:
             self._put(self.console, f"Relatório indisponível: {error}\n")
             return None
@@ -2744,7 +2806,7 @@ class Studio(GeometryUndo):
             return False
         if self.path is not None:
             try:
-                if self._input() == Project.load(self.path):
+                if self._input() == read_data(self.root, "Verificando projeto", Project.load, self.path):
                     return True
             except (OSError, ValueError):
                 pass
@@ -2753,12 +2815,14 @@ class Studio(GeometryUndo):
 
     def _load(self, path):
         try:
-            project = Project.load(path)
+            self.loading.show("Carregando projeto")
+            project = read_data(self.root, "Carregando projeto", Project.load, path)
         except (OSError, ValueError) as error:
             messagebox.showerror("Abrir projeto", str(error))
             return
         self.path = path
         target=self.mode if self.mode in ('cfd','cfdem') else 'cfdem' if project.dem else 'cfd'
+        self.loading.show("Preparando geometria")
         self._switch_mode(target)
         self._apply_project_form(project)
         prior = [name for name in self.settings.get("recent", []) if name != str(path)]
@@ -3203,7 +3267,7 @@ class Studio(GeometryUndo):
                          "script": "Executando script de geometria...", "import": "Importando geometria ou malha...",
                          "cfdem": "Executando tarefa CFD–DEM...", "coupled": "Preparando e executando CFD–DEM...",
                          "particle_script": "Executando script de partículas..."}[operation])
-        self.progress.start(12)
+        self.loading.set_job(True)
 
         def execute():
             result = "Execução interrompida."
@@ -3237,7 +3301,7 @@ class Studio(GeometryUndo):
                     self._update_solver_graph()
                     residuals_changed = False
                 self.worker = None
-                self.progress.stop()
+                self.loading.set_job(False)
                 if self.operation == "coupled" and isinstance(value, tuple):
                     self.tabs.select(self.results)
                     self._show_coupled_result(value)
@@ -3297,7 +3361,7 @@ class Studio(GeometryUndo):
         if self.coupled_result:
             try:
                 cfd = self.solution_case
-                times = CaseFields(cfd).times
+                times = read_data(self.root, "Buscando instantes", CaseFields, cfd).times
                 marker, particles = paraview_case(self.coupled_result, times, self.field_viewer.markers,
                                                   dem_samples(self.coupled_result / "DEM/post/velocity.txt"),
                                                   trajectory=self.dem_trajectory)

@@ -1,5 +1,12 @@
 # Histórico de mudanças
 
+## 0.22.6 - 2026-12-18
+
+- Melhor desempenho ao visualizar e editar muitos obstáculos e geometrias periódicas.
+- Indicador de carregamento para projetos, malhas, campos e trajetórias.
+- Vetores com amostragem, densidade, comprimento e cores configuráveis por velocidade ou pressão.
+- Linhas de corrente com continuidade periódica e exportação PNG com controle de fundo e barra de cores.
+
 ## 0.22.5 - 2026-12-17
 
 - Publica instaladores atualizados para Windows x64 e Linux x86_64 (`.deb` e `.run`).

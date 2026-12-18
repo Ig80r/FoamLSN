@@ -6,51 +6,111 @@ import tkinter as tk
 from dataclasses import replace
 from functools import lru_cache
 from itertools import pairwise
+from types import SimpleNamespace
 
+from .loading import drawing_objects, read_data
 from .field_data import FittedMesh
+from .geometry import Solid
 from .local_refine import cells_near_walls
 from .manipulation import axis_direction, axis_extent, resize_axis
 from .navigation import Camera, drag_translation, wheel_steps
 from .ogrid import preview_lines
 from .paths import flatten, split_curve
+from .project import Box
 from .raster import PlanarRaster
 from .surfaces import section, triangles
 from .volume_view import Surface, rasterize_surface
-from .gpu_view import try_gpu
+from .gpu_view import Instances, try_gpu
 from .periodic_geometry import box_axes, clip_polygon, clip_segment, image_rows, planar_pieces, solid_images
 
 
-@lru_cache(maxsize=32)
-def preview_triangles(solid, geometry, clip_bounds=None):
-    raw=triangles(solid,geometry,samples=32,stacks=16)
-    if clip_bounds is None:return tuple(raw)
-    result=[]
-    for triangle in raw:
-        path=clip_polygon(triangle,*clip_bounds)
-        result.extend((path[0],path[i],path[i+1]) for i in range(1,len(path)-1)
-                      if math.dist(path[0],path[i])>1e-14 and math.dist(path[i],path[i+1])>1e-14)
+@lru_cache(maxsize=1024)
+def _local_triangles(kind, a, b, c, angle, vertices, planar_depth, samples):
+    origin = Solid(kind, "preview", 0.0, 0.0, 0.0, a, b, c, vertices, (), angle)
+    box = Box(1.0, 1.0, planar_depth if planar_depth is not None else 1.0, planar_depth is not None)
+    return tuple(triangles(origin, box, samples=samples, stacks=samples // 2))
+
+
+@lru_cache(maxsize=2048)
+def preview_triangles(solid, geometry, clip_bounds=None, samples=32):
+    planar_depth = geometry.depth if geometry.planar else None
+    local = _local_triangles(solid.kind, solid.a, solid.b, solid.c, solid.angle, solid.vertices, planar_depth, samples)
+    dx, dy, dz = solid.x, solid.y, 0.0 if geometry.planar else solid.z
+    if dx or dy or dz:
+        translated = tuple(
+            tuple((px + dx, py + dy, pz + dz) for px, py, pz in triangle)
+            for triangle in local
+        )
+    else:
+        translated = local
+    if clip_bounds is None:
+        return translated
+    clip_lo, clip_hi = clip_bounds
+    low, high = solid.bounds(geometry)
+    if all(lo >= clo and hi <= chi for lo, hi, clo, chi in zip(low, high, clip_lo, clip_hi)):
+        return translated
+    result = []
+    for triangle in translated:
+        path = clip_polygon(triangle, clip_lo, clip_hi)
+        result.extend((path[0], path[i], path[i + 1]) for i in range(1, len(path) - 1)
+                      if math.dist(path[0], path[i]) > 1e-14 and math.dist(path[i], path[i + 1]) > 1e-14)
     return tuple(result)
 
 
-@lru_cache(maxsize=8)
-def preview_surface(shapes, geometry, hidden, clip_bounds=None):
+@lru_cache(maxsize=4)
+def preview_instances(indexed, geometry, hidden, clip_bounds):
+    rows = []
+    for index, (solid, _) in indexed:
+        if index in hidden:
+            continue
+        if clip_bounds:
+            low, high = solid.bounds(geometry)
+            if any(a < x or b > y for a,b,x,y in zip(low, high, *clip_bounds)):
+                rows.append((preview_triangles(solid, geometry, clip_bounds), (0,0,0), index))
+                continue
+        local = _local_triangles(solid.kind, solid.a, solid.b, solid.c, solid.angle, solid.vertices, None, 32)
+        rows.append((local, (solid.x, solid.y, solid.z), index))
+    return Instances(tuple(rows))
+
+
+@lru_cache(maxsize=4)
+def preview_surface(shapes, geometry, hidden, clip_bounds=None, samples=32):
     points, faces, labels, indices = [], [], [], {}
     for index, shape in enumerate(shapes):
         if index in hidden:
             continue
-        for triangle in preview_triangles(shape, geometry,clip_bounds):
+        for triangle in preview_triangles(shape, geometry, clip_bounds, samples):
             face = []
             for point in triangle:
-                if point not in indices:
-                    indices[point] = len(points)
+                idx = indices.get(point)
+                if idx is None:
+                    idx = len(points)
+                    indices[point] = idx
                     points.append(point)
-                face.append(indices[point])
+                face.append(idx)
             faces.append(tuple(face))
             labels.append(index)
     return Surface(tuple(points), tuple(faces), tuple(labels))
 
 
+@lru_cache(maxsize=16)
+def _cached_refine_cells(geometry, mesh, meshing_solids, _profile):
+    nx, ny = mesh.nx, mesh.ny
+    dx, dy = geometry.length / nx, geometry.height / ny
+    cells = [(i * dx, j * dy, (i + 1) * dx, (j + 1) * dy) for j in range(ny) for i in range(nx)]
+    key_project = SimpleNamespace(geometry=geometry, mesh=mesh, meshing_solids=meshing_solids)
+    return tuple(cells[label] for label in cells_near_walls(key_project, cells))
+
+
 EMPTY_SURFACE=Surface((),(),())
+
+
+def _mesh_preview(path):
+    mesh = FittedMesh.load(path)
+    lines = tuple(sorted({
+        tuple(sorted(edge)) for polygon in mesh.polygons for edge in pairwise(polygon + polygon[:1])
+    }))
+    return mesh.count, lines, PlanarRaster.build(lines)
 
 
 class Viewport(tk.Canvas):
@@ -111,16 +171,20 @@ class Viewport(tk.Canvas):
 
     def _cancel_pending(self, event):
         if event.widget is self:
+            root = self._root()
             for name in ("render_job", "zoom_job"):
-                job = getattr(self,name,None)
+                job = getattr(self, name, None)
                 if job is not None:
-                    self.after_cancel(job)
-                    setattr(self,name,None)
+                    try:
+                        root.after_cancel(job)
+                    except tk.TclError:
+                        pass
+                    setattr(self, name, None)
 
     def schedule(self, _event=None):
         if self.winfo_ismapped() and self.render_job is None:
             delay=max(0,round(16-(time.perf_counter()-self._last_frame)*1000))
-            self.render_job=self.after(delay,self.redraw)
+            self.render_job=self._root().after(delay,self.redraw)
 
     def fit(self, _event=None):
         self.camera.reset()
@@ -133,19 +197,15 @@ class Viewport(tk.Canvas):
             self.fitted_count = 0
             self.raster = None
             if path:
-                mesh = FittedMesh.load(path)
-                self.fitted_count = mesh.count
-                self.fitted_lines = tuple(sorted({
-                    tuple(sorted(edge)) for polygon in mesh.polygons for edge in pairwise(polygon + polygon[:1])
-                }))
-                self.raster = PlanarRaster.build(self.fitted_lines)
+                self.fitted_count, self.fitted_lines, self.raster = read_data(
+                    self, "Preparando malha 2D", _mesh_preview, path)
         self.redraw()
 
     def _zoom(self, event):
         centre = self.winfo_width() / 2, self.winfo_height() / 2
         self.camera.zoom(event.x, event.y, centre, wheel_steps(event))
         if self.zoom_job is None:
-            self.zoom_job = self.after(16, self.redraw)
+            self.zoom_job = self._root().after(16, self.redraw)
 
     def zoom_center(self, steps):
         centre = self.winfo_width() / 2, self.winfo_height() / 2
@@ -161,7 +221,7 @@ class Viewport(tk.Canvas):
         dx, dy = event.x - self.drag[0], event.y - self.drag[1]
         self.camera.pan(dx, dy)
         self._remember(event)
-        if self.show_grid and not getattr(self,"gpu",None):
+        if (self.show_grid or (self.project and self.project.geometry.planar)) and not getattr(self,"gpu",None):
             self.move("scene", dx, dy)
             self.pan_pending = True
         else:
@@ -185,15 +245,29 @@ class Viewport(tk.Canvas):
         resize = self.handle is not None and math.dist(self.drag, self.handle) <= 11
         rotate = self.rotation_handle is not None and math.dist(self.drag, self.rotation_handle) <= 12
         axis = next((a for a, (point, _) in self.axis_handles.items() if math.dist(self.drag, point) <= 11), None)
+        hit = None
         if not (resize or rotate or axis is not None):
-            hits = [row for row in reversed(self.object_hits) if inside(self.drag, row[1])]
-            def hit_order(i):
-                shape = self.shape_at(i)
-                depth = (shape.z*math.sin(self.elevation) -
-                         (shape.y*math.cos(self.angle)-shape.x*math.sin(self.angle))*math.cos(self.elevation))
-                return i in self.scene_wire, -depth
-            hit = min(hits, key=lambda row:hit_order(row[0]), default=None)
-            index = hit[0] if hit else None
+            picked = -1
+            if not self.project.geometry.planar:
+                gpu = getattr(self, "gpu", None)
+                if gpu and gpu.visible and gpu.pick_list:
+                    picked = gpu.pick(self.drag[0], self.drag[1])
+                elif getattr(self, "_raster_labels", None) is not None:
+                    px, py = int(self.drag[0]), int(self.drag[1])
+                    rw, rh = self.winfo_width(), self.winfo_height()
+                    if 0 <= px < rw and 0 <= py < rh:
+                        picked = int(self._raster_labels[py * rw + px]) - 1
+            if picked >= 0:
+                index = picked
+            else:
+                hits = [row for row in reversed(self.object_hits) if inside(self.drag, row[1])]
+                def hit_order(i):
+                    shape = self.shape_at(i)
+                    depth = (shape.z*math.sin(self.elevation) -
+                             (shape.y*math.cos(self.angle)-shape.x*math.sin(self.angle))*math.cos(self.elevation))
+                    return i in self.scene_wire, -depth
+                hit = min(hits, key=lambda row:hit_order(row[0]), default=None)
+                index = hit[0] if hit else None
         self.on_select(index)
         if index is not None:
             solid = self.shape_at(index)
@@ -333,16 +407,24 @@ class Viewport(tk.Canvas):
 
     def redraw(self, event=None):
         if self.render_job is not None:
-            self.after_cancel(self.render_job)
+            try:
+                self._root().after_cancel(self.render_job)
+            except tk.TclError:
+                pass
             self.render_job = None
         if not self.winfo_ismapped():
             return
         self._last_frame=time.perf_counter()
         if self.zoom_job is not None:
-            self.after_cancel(self.zoom_job)
+            try:
+                self._root().after_cancel(self.zoom_job)
+            except tk.TclError:
+                pass
             self.zoom_job = None
         self.pan_pending = False
         self.project_point = None
+        self._raster_labels = None
+        self._active_gpu = None
         background, border, grid, foreground = (
             ("#151B1A", "#82BD91", "#33463c", "#DCE5DD") if self.dark else
             ("#F5F5EF", "#3D8050", "#bfd2c1", "#293B30")
@@ -410,27 +492,65 @@ class Viewport(tk.Canvas):
             return width / 2 + offset_x + (x - cx) * scale, height / 2 + offset_y - (y - cy) * scale
 
         self.planar_origin = screen((0, 0, 0)) if geometry.planar else None
-        self.project_point = lambda p: screen(tuple(value / maximum for value in p))
+        unit = self.projection[0]
+        ox, oy = screen((0, 0, 0))
+        if geometry.planar:
+            self.project_point = lambda p: (ox + p[0] * unit, oy - p[1] * unit)
+            camera = (ox, oy, unit)
+            if getattr(self, "_planar_camera", None) != camera:
+                self._planar_camera = camera
+                self._planar_paths = {}
+            current_paths = {}
+            # Cache world contours independently of pan/zoom (including periodic cuts).
+            world_contours = getattr(self, "_world_contours", {})
+            next_contours = {}
+        else:
+            def project_point(point):
+                x, y = rotate(point)
+                return ox + x * unit, oy - y * unit
+            self.project_point = project_point
 
         self.world_paths={}
-        if geometry.planar:
-            active_gpu=try_gpu(self)
-            if active_gpu:
-                bounds=(((x0,y0,0),(x1,y1,0)) if self.scene_bounds else
-                        ((0,0,0),(geometry.length,geometry.height,0)))
-                active_gpu.render(EMPTY_SURFACE,b"",width,height,bounds,0,math.pi/2,self.projection[0],
-                                  (width/2+offset_x,height/2+offset_y),bytes.fromhex(background[1:]),shaded=False)
+        active_gpu=try_gpu(self)
+        self._active_gpu=active_gpu
+        # Use the upper bound of a zoom bucket to avoid rebuilding GPU lines
+        # on every wheel event. The bucket changes only when detail must increase.
+        detail_unit = 2.0 ** math.ceil(math.log2(unit)) if geometry.planar else None
+        self.detail_unit = detail_unit
+        world_cache_key=(
+            project.geometry, detail_unit,
+            project.mesh if self.show_grid else None,
+            project.solids,
+            project.boundaries,
+            project.profile,
+            project.patch_pairs,
+            project.refinement_regions,
+            self.scene_shapes,
+            tuple(sorted(self.scene_wire)) if self.scene_wire else (),
+            self.scene_periodic,
+            self.context_edges,
+            self.show_grid,
+            self.display_mode,
+            self.selected_solid, getattr(self, "selected", None),
+            self.dark,
+            self.fitted_lines,
+        ) if active_gpu else None
+        cached_world = active_gpu is not None and getattr(self, "_world_layers_key", None) == world_cache_key
+        self._cached_world = cached_world
+        if geometry.planar and active_gpu:
+            bounds=(((x0,y0,0),(x1,y1,0)) if self.scene_bounds else
+                    ((0,0,0),(geometry.length,geometry.height,0)))
+            active_gpu.render(EMPTY_SURFACE,b"",width,height,bounds,0,math.pi/2,self.projection[0],
+                              (width/2+offset_x,height/2+offset_y),bytes.fromhex(background[1:]),shaded=False)
 
         def line(start, end, color, weight=1):
-            self.world_paths.setdefault((color,weight),[]).append(tuple(tuple(v*maximum for v in p) for p in (start,end)))
-            self.create_line(*screen(start), *screen(end), fill=color, width=weight,tags="world")
+            if not cached_world:
+                self.world_paths.setdefault((color,weight),[]).append(tuple(tuple(v*maximum for v in p) for p in (start,end)))
+            if not active_gpu:
+                self.create_line(*screen(start), *screen(end), fill=color, width=weight,tags="world")
 
         if local and geometry.planar and not generated and project.mesh.nx * project.mesh.ny <= 10000:
-            nx, ny = project.mesh.nx, project.mesh.ny
-            dx, dy = geometry.length / nx, geometry.height / ny
-            cells = [(i * dx, j * dy, (i + 1) * dx, (j + 1) * dy) for j in range(ny) for i in range(nx)]
-            for label in cells_near_walls(project, cells):
-                a, b, c, d = cells[label]
+            for a, b, c, d in _cached_refine_cells(geometry, project.mesh, project.meshing_solids, project.profile):
                 self.create_rectangle(*screen((a / maximum, b / maximum, 0)), *screen((c / maximum, d / maximum, 0)),
                                       fill="#2e5d68" if self.dark else "#b7e3e5", width=0)
         directions = (
@@ -451,7 +571,7 @@ class Viewport(tk.Canvas):
                 pos = length * fraction
                 line(start(pos), end(pos), grid)
         mesh_layer=None
-        if fitted or generated:
+        if (fitted or generated) and not cached_world:
             try:
                 lines = self.fitted_lines if generated else preview_lines(project)
                 shade = "#678b72" if self.dark else "#719d79"
@@ -511,24 +631,49 @@ class Viewport(tk.Canvas):
                 x, y, z = point
                 return z * elevation_sin - (y * azimuth_cos - x * azimuth_sin) * elevation_cos
 
-            indexed = tuple(sorted(indexed, key=lambda row: depth((row[1][0].x, row[1][0].y, row[1][0].z))))
-            surface = preview_surface(tuple(s for _,(s,_) in indexed), geometry,
-                                      frozenset(j for j,(i,_) in enumerate(indexed) if self.display_mode=='wire' or i in self.scene_wire),clip_bounds)
-            surface=Surface(surface.points,surface.triangles,tuple(indexed[i][0] for i in surface.labels))
+            # Bound CPU preview tessellation only. Mesh export uses surfaces.triangles independently.
+            samples = 32
+            if not active_gpu and len(indexed) > 32:
+                samples = 16 if len(indexed) <= 100 else 12
+            if active_gpu:
+                surface = (EMPTY_SURFACE if self.display_mode == "wire" else
+                           read_data(self, "Preparando geometria 3D", preview_instances,
+                                     indexed, geometry, frozenset(self.scene_wire), clip_bounds))
+            else:
+                base_surface = read_data(
+                    self, "Preparando geometria 3D", preview_surface,
+                    tuple(s for _, (s, _) in indexed),
+                    geometry,
+                    frozenset(j for j, (i, _) in enumerate(indexed) if self.display_mode == 'wire' or i in self.scene_wire),
+                    clip_bounds, samples,
+                )
+                label_map = tuple(i for i, _ in indexed)
+                remapped_key = (id(base_surface), label_map)
+                if (getattr(self, "_surface_cache_key", None) == remapped_key
+                        and getattr(self, "_surface_base_ref", None) is base_surface):
+                    surface = self._surface_cache_val
+                else:
+                    if all(j == label_map[j] for j in range(len(label_map))):
+                        surface = base_surface
+                    else:
+                        surface = Surface(base_surface.points, base_surface.triangles,
+                                          tuple(label_map[i] for i in base_surface.labels))
+                    self._surface_cache_key = remapped_key
+                    self._surface_base_ref = base_surface
+                    self._surface_cache_val = surface
             colors = b"".join(bytes.fromhex(("#eda56b" if i == self.selected_solid else color)[1:])
                               for i, (_, color) in enumerate(shapes))
-            gpu=try_gpu(self)
-            if gpu:
-                active_gpu=gpu
+            if active_gpu:
                 bounds=self.scene_bounds or ((0,0,0),(geometry.length,geometry.height,geometry.depth))
-                gpu.render(surface,colors,width,height,bounds,self.angle,self.elevation,self.projection[0],
-                           (width/2+offset_x,height/2+offset_y),bytes.fromhex(background[1:]),
-                           wire=self.display_mode=="edges")
+                active_gpu.render(surface,colors,width,height,bounds,self.angle,self.elevation,self.projection[0],
+                                  (width/2+offset_x,height/2+offset_y),bytes.fromhex(background[1:]),
+                                  wire=self.display_mode=="edges")
                 raster=True
             else:
                 projected = [(*self.project_point(point), depth(point)*self.projection[0]) for point in surface.points]
                 raster = rasterize_surface(surface, projected, width, height, colors, bytes.fromhex(background[1:]))
                 if raster:
+                    self._raster_labels = raster[1]
                     self.image = tk.PhotoImage(data=raster[0], format="PPM", master=self)
                     item = self.create_image(0, 0, image=self.image, anchor="nw")
                     self.tag_lower(item)
@@ -538,7 +683,7 @@ class Viewport(tk.Canvas):
                     continue
                 selected = index == self.selected_solid
                 rgb = bytes.fromhex(("#eda56b" if selected else color)[1:])
-                for triangle in preview_triangles(solid, geometry,clip_bounds):
+                for triangle in preview_triangles(solid, geometry, clip_bounds, samples):
                     a, b, c = triangle
                     first, second = (tuple(v-u for u, v in zip(a, p)) for p in (b, c))
                     outward = tuple(first[(i+1)%3]*second[(i+2)%3]-first[(i+2)%3]*second[(i+1)%3] for i in range(3))
@@ -549,20 +694,55 @@ class Viewport(tk.Canvas):
                     rendered.append((sum(map(depth, triangle)), triangle, "#" + bytes(int(v*light) for v in rgb).hex()))
             for _, face, rgb in sorted(rendered):
                 self.create_polygon(*(v for point in face for v in self.project_point(point)), fill=rgb, outline=rgb)
-        for index, (solid, color) in indexed:
+        # Keep a separate layer for the active obstacle. A drag should only
+        # submit the moving outline, even with thousands of static neighbours.
+        static_key = None
+        if active_gpu and geometry.planar and self.scene_shapes is None and self.selected_solid is not None:
+            static_key = (tuple((i,s) for i,s in enumerate(project.solids) if i != self.selected_solid),
+                          geometry, project.profile, project.boundaries, self.dark, detail_unit, len(indexed)>=32)
+        reuse_static = static_key is not None and static_key == getattr(self, "_static_key", None)
+        static_paths = []
+        for index, (solid, color) in drawing_objects(self, indexed):
             region = geometry.planar and self.scene_shapes is None and index>=len(project.solids)
             shade = color if region else "#f4c166" if self.dark and index == self.selected_solid else (
                 "#9b580e" if index == self.selected_solid else color
             )
-            if periodic and geometry.planar and not region and (self.scene_shapes is None or index in self.scene_periodic):
-                centre=self.project_point((solid.x,solid.y,0))
-                pieces=planar_pieces(project,solid)
-                for piece in pieces:
-                    path=tuple(self.project_point((*p,0)) for p in piece)
-                    self.create_polygon(*(v for p in path for v in p),fill='',outline=shade,width=2,tags='world')
-                    self.world_paths.setdefault((shade,2),[]).append(tuple((*p,0) for p in (*piece,piece[0])))
-                    self.object_hits.append((index,path,centre))
-                points=tuple(self.project_point((*p,0)) for p in section(solid))
+            if geometry.planar and not region:
+                clipped = periodic and (self.scene_shapes is None or index in self.scene_periodic)
+                # Small round obstacles need fewer vertices at this zoom. Always
+                # keep the exact periodic cuts, polygon corners and editing handles.
+                samples = 48
+                if len(indexed) >= 32 and solid.kind in ("circle","ellipse"):
+                    radius = max(solid.a, solid.b if solid.kind == "ellipse" else solid.a)*detail_unit
+                    samples = 16 if radius < 12 else 24 if radius < 32 else 48
+                key = (solid, geometry, project.profile, project.boundaries, clipped, samples)
+                cached = self._planar_paths.get(key)
+                if cached is None:
+                    pieces = world_contours.get(key)
+                    if pieces is None:
+                        if clipped and project.profile is None:
+                            low, high = solid.bounds(geometry)
+                            clipped = min(low[:2]) < 0 or high[0] > geometry.length or high[1] > geometry.height
+                        pieces = planar_pieces(project, solid) if clipped else (section(solid, samples),)
+                    contour = section(solid, samples)
+                    points = tuple(map(self.project_point, contour))
+                    paths = tuple(points if piece is contour else tuple(map(self.project_point, piece))
+                                  for piece in pieces)
+                    cached = points, paths, pieces
+                current_paths[key] = cached
+                points, paths, pieces = cached
+                next_contours[key] = pieces
+                centre = self.project_point((solid.x, solid.y, 0))
+                for path, piece in zip(paths, pieces):
+                    if not active_gpu:
+                        self.create_polygon(*path, fill='', outline=shade, width=2, tags='world')
+                    elif not cached_world:
+                        if static_key is not None and index != self.selected_solid:
+                            if not reuse_static:
+                                static_paths.append(tuple((*p, 0) for p in (*piece, piece[0])))
+                        else:
+                            self.world_paths.setdefault((shade, 2), []).append(tuple((*p, 0) for p in (*piece, piece[0])))
+                    self.object_hits.append((index, path, centre))
             else:
                 points, centre = self._draw_solid(solid, geometry, maximum, screen, shade,
                                                   geometry.planar or self.display_mode in ("wire", "edges") or index in self.scene_wire or index == self.selected_solid,
@@ -577,6 +757,9 @@ class Viewport(tk.Canvas):
                 for face, (a, b) in enumerate(pairwise((*points, points[0])), 1):
                     self.create_text((a[0] + b[0]) / 2 + 4, (a[1] + b[1]) / 2 - 5,
                                      text=str(face), anchor="sw", fill=foreground)
+        if geometry.planar:
+            self._planar_paths = current_paths
+            self._world_contours = next_contours
         if self.draft and self.draft.points:
             self._draw_path(lambda p: screen((p[0] / maximum, p[1] / maximum, 0)), border)
         if self.manipulation_enabled and self.selected_solid in self.objects:
@@ -638,20 +821,35 @@ class Viewport(tk.Canvas):
                 self.create_text(end[0], end[1] - 7, text=label, fill=color, tags="hud")
         self.create_text(18, height - 15, text=footer + "\n" + hints, anchor="sw", fill=foreground,
                          font=("Segoe UI", 9), tags="hud")
+        overlay = getattr(self, "_draw_overlay", None)
+        if overlay:
+            overlay()
         self.addtag_all("scene")
         self.dtag("hud", "scene")
         self.tag_raise("hud")
-        overlay=getattr(self,"_draw_overlay",None)
-        if overlay:overlay()
         if active_gpu:
-            layers=[(tuple(paths),color,weight) for (color,weight),paths in self.world_paths.items()]
-            if mesh_layer:layers.insert(0,mesh_layer)
-            active_gpu.world_lines(layers)
+            if not cached_world:
+                layers=[(tuple(paths),color,weight) for (color,weight),paths in self.world_paths.items()]
+                if static_key is not None:
+                    if not reuse_static:
+                        self._static_key = static_key
+                        self._static_layer = (tuple(static_paths), "#efa678" if self.dark else "#ad4f23", 2)
+                    layers.insert(0,self._static_layer)
+                if mesh_layer:layers.insert(0,mesh_layer)
+                self._world_layers_key=world_cache_key
+                self._world_layers_val=tuple(layers)
+            active_gpu.world_lines(self._world_layers_val)
             active_gpu.present()
+        else:
+            self._world_layers_key=None
+            self._world_layers_val=None
 
     def _draw_solid(self, solid, geometry, length_scale, screen, shade, wire=True,clip_bounds=None):
         def project(point):
             return screen(tuple(value / length_scale for value in point))
+
+        active_gpu = getattr(self, "_active_gpu", None)
+        cached_world = getattr(self, "_cached_world", False)
 
         def outline(points, closed=True):
             if clip_bounds:
@@ -659,21 +857,40 @@ class Viewport(tk.Canvas):
                 if len(points)<2:return
             if not wire:
                 return
+            if not cached_world:
+                physical=tuple(points)
+                if closed:physical+=physical[:1]
+                self.world_paths.setdefault((shade,2),[]).append(physical)
+            if active_gpu:
+                return
             path = [project(point) for point in points]
             if closed:
                 path.append(path[0])
-            physical=tuple(points)
-            if closed:physical+=physical[:1]
-            self.world_paths.setdefault((shade,2),[]).append(physical)
             self.create_line(*(coordinate for point in path for coordinate in point), fill=shade, width=2,tags="world")
 
         low, high = solid.bounds(geometry)
+        centre = project((solid.x, solid.y, 0 if geometry.planar else solid.z))
+        if not wire and not geometry.planar:
+            if clip_bounds:
+                clip_lo, clip_hi = clip_bounds
+                low = tuple(max(a, b) for a, b in zip(low, clip_lo))
+                high = tuple(min(a, b) for a, b in zip(high, clip_hi))
+            if any(lo >= hi for lo, hi in zip(low, high)):
+                return (), centre
+            xs, ys = zip(*(
+                project((x, y, z))
+                for x in (low[0], high[0])
+                for y in (low[1], high[1])
+                for z in (low[2], high[2])
+            ))
+            x0, x1 = min(xs), max(xs)
+            y0, y1 = min(ys), max(ys)
+            return ((x0, y0), (x1, y0), (x1, y1), (x0, y1)), centre
         section_xy = section(solid)
         ellipsoid = solid.kind in ("sphere", "ellipsoid")
         z = solid.z if ellipsoid else low[2]
         base = [(x, y, z) for x, y in section_xy]
         outline(base)
-        centre = project((solid.x, solid.y, 0 if geometry.planar else solid.z))
         if geometry.planar:
             return [project(p) for p in base], centre
         if ellipsoid:
