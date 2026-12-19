@@ -2,8 +2,8 @@
 
 import ctypes as ct
 import sys
-import tkinter as tk
-from tkinter import filedialog, messagebox
+from .frontend import widgets as tk, QT, WidgetError
+from .frontend import filedialog, messagebox
 
 
 def _bgrx(data):
@@ -81,7 +81,8 @@ def _x11(window, w, h):
 def capture(view):
     view.pause()
     canvas = view.volume if view.volume_mode else view.canvas
-    canvas.update_idletasks()
+    if not QT:
+        canvas.update_idletasks()
     w,h = canvas.winfo_width(),canvas.winfo_height()
     if not view.values or not canvas.winfo_viewable() or w < 210 or h < 150:
         raise ValueError("Abra um resultado e deixe o painel visível.")
@@ -91,8 +92,13 @@ def capture(view):
         view.redraw()
         if view.volume_mode:
             canvas.redraw()
-        canvas.update_idletasks()
+        if not QT:
+            canvas.update_idletasks()
         rgb = canvas.export_rgb
+        if rgb is None and hasattr(canvas, "scene_rgb"):
+            rgb = canvas.scene_rgb(w, h)
+        if rgb is None and QT:
+            raise ValueError("O painel Qt ainda não está pronto para exportar.")
         if rgb is None:
             if sys.platform == "win32":
                 rgb = _windows(canvas.winfo_id(), w,h)
@@ -118,5 +124,5 @@ def export_png(view):
             defaultextension=".png", filetypes=[("Imagem PNG","*.png")], initialfile="resultado.png")
         if path:
             image.write(path, format="png")
-    except (OSError, ValueError, tk.TclError) as error:
+    except (OSError, ValueError, WidgetError) as error:
         messagebox.showerror("Exportar PNG",str(error),parent=view)

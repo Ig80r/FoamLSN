@@ -9,13 +9,19 @@ description = "Desktop workspace for OpenFOAM CFD cases"
 requires-python = ">=3.12"
 
 [project.optional-dependencies]
+qt = ["PySide6-Essentials>=6.8.3,<7"]
 test = ["pytest>=8"]
 gmsh = ["gmsh>=4.12,<5"]
 
 [project.scripts]
+foamlsn-qt = "ui_qt.shell:launch"
 foamstudio = "foamstudio.__main__:main"
 
+[tool.setuptools.packages.find]
+include = ["foamstudio", "ui_qt"]
+
 [tool.setuptools.package-data]
+ui_qt = ["theme.qss", "assets/icons/*.svg"]
 foamstudio = ["bridge.sh", "cfdem_smoke.sh", "assets/*.png", "assets/*.svg", "assets/*.ico", "assets/cfdem-cylinder/*.C", "assets/cfdem-cylinder/*.H", "assets/cfdem-cylinder/Make/*", "_raster.dll", "_raster.so", "_slicer*.dll", "_slicer*.so"]
 
 [tool.pytest.ini_options]

@@ -1,6 +1,6 @@
 """Scrollable model catalog with cost and compatibility visible together."""
-import tkinter as tk
-from tkinter import ttk
+from .frontend import widgets as tk
+from .frontend import ttk
 from .flow_models import FLOW_CATALOG,availability
 
 

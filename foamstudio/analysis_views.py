@@ -1,9 +1,9 @@
 """Tk views for convergence and native OpenFOAM fields."""
 
 import math
-import tkinter as tk
+from .frontend import LIGHT_CANVAS, widgets as tk
 from bisect import bisect_right
-from tkinter import ttk
+from .frontend import ttk
 
 from .loading import read_data
 from .field_data import FittedMesh, Grid, PlanarMesh, field_data, field_times
@@ -25,7 +25,7 @@ from .volume_view import VolumeMesh, VolumeView, draw_particle
 
 THEMES = {
     True: ("#151B1A", "#DCE5DD", "#33463c"),
-    False: ("#F5F5EF", "#293B30", "#bfd2c1"),
+    False: (LIGHT_CANVAS, "#293B30", "#bfd2c1"),
 }
 SERIES = {"Ux": "#82bd91", "Uy": "#5289ef", "Uz": "#b17ae8", "p": "#eda56b", "k": "#f06d8d",
           "omega": "#aab83c", "epsilon": "#c9b663"}

@@ -2,9 +2,9 @@
 
 import json
 import math
-import tkinter as tk
+from .frontend import widgets as tk
 from pathlib import Path, PurePosixPath
-from tkinter import filedialog, messagebox, ttk
+from .frontend import filedialog, messagebox, ttk
 
 from .loading import read_data
 from .analysis_views import FieldViewer
@@ -13,7 +13,7 @@ from .cfdem_case import CoupledBox
 from .field_data import field_times
 from .case_fields import CaseFields
 from .project import Box, Project, Resolution, Gravity
-from .ui_sections import SectionTabs
+from .frontend import SectionTabs
 
 
 GEOMETRIES = ("Tutorial de sedimentação", "Coluna retangular (fluxo Y)", "Canal retangular (fluxo X)")

@@ -1,0 +1,83 @@
+QWidget {color:$text; background:$base; font-family:"IBM Plex Sans","Segoe UI","DejaVu Sans";font-size:10pt;font-weight:400;}
+#header, #rail, #inspector, #console {background:$panel;}
+#header QLabel, #header QMenuBar, #rail QLabel, #inspector QLabel, #console QLabel {background:transparent;}
+#brand {font-size:15pt;font-weight:600;color:$highlight;}
+#project {font-weight:600;}
+#heading {font-size:16pt;font-weight:600;}
+#section {color:$highlight;font-weight:600;padding:6px 0;border-bottom:1px solid $border;}
+#hint {color:$muted;}
+QMenuBar::item {padding:6px 8px;}
+QMenuBar::item:selected,QMenu::item:selected {background:$active;}
+QMenu {padding:5px;border:1px solid $border;}
+QMenu::item {padding:7px 22px;}
+QMenu::separator {height:1px;background:$border;margin:4px;}
+QPushButton,QToolButton,QComboBox,QLineEdit,QSpinBox,QDoubleSpinBox {background:$secondary;border:1px solid $border;border-radius:5px;padding:5px 8px;min-height:18px;}
+QPushButton:hover,QToolButton:hover,QTabBar::tab:hover {background:$active;}
+QPushButton:checked,#rail QPushButton:checked {color:$highlight;background:$active;border:1px solid $accent;}
+#rail QPushButton {text-align:left;padding:10px;background:transparent;border:1px solid transparent;}
+#rail QPushButton:hover {background:$active;}
+QPushButton#primary {background:$accent;color:$ink;font-weight:600;padding:7px 14px;}
+QPushButton#primary:hover {background:$hover;}
+QWidget:disabled,QPushButton#primary:disabled {color:$disabled;}
+QPushButton#primary:disabled {background:$active;}
+QLineEdit,QSpinBox,QDoubleSpinBox,QPlainTextEdit {font-family:"JetBrains Mono",Consolas,"DejaVu Sans Mono";}
+QLineEdit:focus,QComboBox:focus {border-color:$accent;}
+QListWidget,QPlainTextEdit,QTreeWidget {border:1px solid $border;background:$field;border-radius:5px;selection-background-color:$active;}
+QTabWidget::pane {border:none;}
+QTabBar::tab {padding:8px;background:$panel;}
+QTabBar::tab:selected {color:$highlight;border-bottom:2px solid $accent;}
+QScrollArea {border:0;}
+QScrollBar:vertical {background:transparent;width:6px;margin:0;}
+QScrollBar:horizontal {background:transparent;height:6px;margin:0;}
+QScrollBar::handle {background:$thumb;border-radius:3px;min-height:24px;min-width:24px;}
+QScrollBar::handle:hover {background:$muted;}
+QScrollBar::add-line,QScrollBar::sub-line {width:0;height:0;border:none;background:transparent;}
+QScrollBar::add-page,QScrollBar::sub-page {background:transparent;}
+QScrollBar::up-arrow,QScrollBar::down-arrow {image:none;}
+#inspector QWidget[class=QWidget], #emptyActions {background:transparent;}
+#inspector QLineEdit,#inspector QComboBox,#inspector QListWidget,QLineEdit,QComboBox,QSpinBox,#unitInput,#inspector #unitInput {background:$field;border:1px solid $border;border-radius:5px;}
+#inspector QPushButton {background:$secondary;}
+#inspector #primary {background:$accent;color:$ink;}
+#inspector #primary:hover {background:$hover;}
+#inspector #primary:disabled {background:$active;color:$disabled;}
+#inspector QWidget:disabled {color:$disabled;}
+#inspector QPushButton:hover {background:$active;}
+#inspector QPushButton#compact,QPushButton#compact {padding:3px 6px;background:transparent;color:$subtle;}
+#inspector QPushButton#compact:hover {background:$border;}
+#inspector QPushButton#compact:disabled {color:$disabled;border-color:$border;}
+#inspector #unitInput QLineEdit,#unitInput QLineEdit {border:0;background:transparent;}
+#unit {font-family:"JetBrains Mono","Consolas","DejaVu Sans Mono";color:$muted;background:transparent;}
+#actionBar {border-top:1px solid $border;}
+#rail {border-right:1px solid $border;}
+#rail QComboBox {color:$highlight;border-color:$accent;font-weight:600;padding:8px 28px 8px 10px;}
+QComboBox {padding-right:28px;}
+QComboBox::drop-down {width:26px;border:none;subcontrol-origin:padding;subcontrol-position:center right;}
+QComboBox::down-arrow {image:url("$icons/chevron-down.svg");width:16px;height:16px;}
+QComboBox QAbstractItemView,#inspector QComboBox QAbstractItemView {background:$panel;selection-background-color:$active;}
+#consoleButton {background:transparent;border:none;padding:3px 8px;font-weight:500;}
+#consoleButton:hover {background:$border;}
+#state {padding:0 12px;color:$highlight;font-weight:500;}
+#console QPushButton {padding:3px 8px;}
+#header {border-bottom:1px solid $border;}
+#inspector QScrollBar:vertical {background:transparent;}
+QSplitter::handle {background:$border;}
+QSplitter::handle:hover {background:$accent;}
+QProgressBar {background:$border;border:0;border-radius:3px;}
+QProgressBar::chunk {background:$accent;}
+
+QLineEdit:focus,QComboBox:focus,QSpinBox:focus,QDoubleSpinBox:focus,QPlainTextEdit:focus,
+#inspector QLineEdit:focus,#inspector QComboBox:focus,#inspector QSpinBox:focus,
+#unitInput[editing="true"],#inspector #unitInput[editing="true"] {border-color:$accent;}
+QWidget {selection-background-color:$active;selection-color:$highlight;}
+QMenuBar::item:selected,QMenu::item:selected,#rail QPushButton:checked:hover {color:$highlight;background:$active;}
+QCheckBox:checked,QRadioButton:checked {color:$highlight;}
+QSlider::sub-page:horizontal {background:$accent;}
+QSlider::handle:horizontal {background:$highlight;border:1px solid $border;width:12px;border-radius:5px;}
+#console QPushButton#consoleTab {background:transparent;border:0;padding:3px 8px;color:$muted;}
+#console QPushButton#consoleTab:checked {background:$active;color:$highlight;font-weight:600;}
+#console QPushButton#consoleTab:hover {background:$secondary;color:$text;}
+#themeToggle {background:transparent;padding:3px 9px;border:1px solid $border;}
+#themeToggle:hover {background:$active;}
+QScrollBar:vertical {width:5px;}
+QScrollBar::handle:vertical {border-radius:2px;}
+QScrollArea {padding-right:3px;}

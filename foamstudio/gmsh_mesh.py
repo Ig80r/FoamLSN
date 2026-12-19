@@ -16,8 +16,67 @@ from .project import GMSH_ALGORITHMS
 from .section_mesh import signed_area, split_cell, write_planar
 from .surfaces import section
 from .refinement import size_controls
-from .periodic_geometry import crosses_periodic, fluid_loops, domain_contour
+from .periodic_geometry import crosses_periodic, fluid_loops, domain_contour, image_rows
 from .planar import area, inside
+
+
+def circular_runs(path, names, circles, tolerance):
+    """Recover exact arcs only on unchanged stretches of a periodic circle.
+
+    Keep mixed polygon intersections on their original chords.
+    """
+    # The overlay finds intersections on sampled chords. At a junction
+    # between two circular walls restore their analytic intersection.
+    path = list(path)
+    for i, name in enumerate(names):
+        if name == names[i-1] or name not in circles or names[i-1] not in circles:
+            continue
+        candidates = []
+        for (x,y), r in circles[names[i-1]]:
+            for (u,v), s in circles[name]:
+                d = math.hypot(u-x,v-y)
+                if not abs(r-s) < d < r+s:
+                    continue
+                a = (r*r - s*s + d*d)/(2*d)
+                h = math.sqrt(max(0, r*r - a*a))
+                dx,dy = (u-x)/d,(v-y)/d
+                for sign in (-1,1):
+                    q = (x+a*dx-sign*h*dy,y+a*dy+sign*h*dx)
+                    if math.dist(q,path[i]) < min(r,s)*.025:
+                        candidates.append(q)
+        if candidates:
+            path[i] = min(candidates,key=lambda q:math.dist(q,path[i]))
+    path = tuple(path)
+    ends = (*path[1:], path[0])
+    centers = []
+    for name, a, b in zip(names, path, ends):
+        center = next((c for c, radius in circles.get(name, ())
+                       if abs(math.dist(a, c)-radius) <= tolerance
+                       and abs(math.dist(b, c)-radius) <= tolerance), None)
+        centers.append(center)
+    first = next((i for i, c in enumerate(centers)
+                  if (names[i-1], centers[i-1]) != (names[i], c)), 0)
+    path = path[first:] + path[:first]
+    names = names[first:] + names[:first]
+    centers = centers[first:] + centers[:first]
+    vertices, labels, arcs = [], [], []
+    i = 0
+    while i < len(path):
+        center = centers[i]
+        j = i + 1
+        if center is not None:
+            while j < len(path) and centers[j] == center and names[j] == names[i]:
+                j += 1
+        # Each built-in Gmsh arc must be shorter than pi. Split evenly,
+        # including the small caps at a periodic cut.
+        span = sum(math.dist(path[k], path[(k+1) % len(path)]) for k in range(i,j))
+        count = min(j-i, max(2, math.ceil(span / (math.pi/2 * math.dist(path[i],center))))) if center else 1
+        for n in range(count):
+            vertices.append(path[i + round(n*(j-i)/count)])
+            labels.append(names[i])
+            arcs.append(center)
+        i = j
+    return tuple(vertices), labels, arcs
 
 
 def wrapped_geometry(project, point, loop, limit_short_edges, wall, bulk):
@@ -33,13 +92,27 @@ def wrapped_geometry(project, point, loop, limit_short_edges, wall, bulk):
             q=tuple(x+min(1,max(0,t))*d for x,d in zip(a,delta))
             if math.dist(p,q)<=epsilon:return q
         return p
+    circles = defaultdict(list)
+    for index, image in image_rows(project):
+        if image.kind == "circle":
+            circles[f"solid_{index+1}"].append(((image.x,image.y),image.a))
+    center_ids = {}
     for i,(path,names) in enumerate(contours,1):
         path=tuple(map(snap,path))
-        tags=loop([point(x,y) for x,y in path])
+        original = path
+        path, names, arcs = circular_runs(path, names, circles, epsilon)
+        for center in arcs:
+            if center and center not in center_ids:
+                center_ids[center] = point(*center)
+        tags=loop([point(x,y) for x,y in path], arcs=[center_ids.get(c) for c in arcs])
         for tag,name,a,b in zip(tags,names,path,(*path[1:],path[0])):
             groups[name].append(tag);segments[tag]=(a,b)
             limit_short_edges((a,b),(tag,),wall if name.startswith('solid_') else bulk)
-        (positive if area(path)>0 else holes).append((i,path))
+            if name in circles and project.mesh.refine_obstacles:
+                target = circles[name][0][1] / 4
+                if target < wall:
+                    limit_short_edges((a,b),(tag,),wall, curvature=target)
+        (positive if area(original)>0 else holes).append((i,original))
     surfaces=[]
     for tag,(_,path) in enumerate(positive,1):
         rings=[positive[tag-1][0],*(i for i,hole in holes if inside(hole[0],path))]
@@ -76,11 +149,13 @@ def geometry_script(project):
         points.append(f"Point({len(points) + 1}) = {{{x:.17g}, {y:.17g}, 0, {bulk:.17g}}};")
         return len(points)
 
-    def loop(vertices, kind="Line", center=None, major=None, hole=False, handles=()):
+    def loop(vertices, kind="Line", center=None, major=None, hole=False, handles=(), arcs=()):
         tags = []
         for index, (a, b) in enumerate(zip(vertices, vertices[1:] + vertices[:1])):
             primitive = kind
-            if handles and handles[index]:
+            if arcs and arcs[index]:
+                primitive, nodes = "Circle", (a, arcs[index], b)
+            elif handles and handles[index]:
                 nodes = (a, *(point(x, y) for x, y in handles[index]), b)
                 primitive = "Bezier"
             else:
@@ -91,7 +166,11 @@ def geometry_script(project):
         loops.append(f"Curve Loop({len(loops) + 1}) = {{{', '.join(map(str, order))}}};")
         return tags
 
-    def limit_short_edges(vertices, tags, size):
+    def limit_short_edges(vertices, tags, size, curvature=None):
+        if curvature:
+            # Group comparable radii to avoid one Distance field per particle.
+            short_edges[2.0**math.floor(math.log2(curvature))].extend(tags)
+            return
         # Keep each physical boundary intact. Fine sizing near a short edge
         # avoids a thin cell joining that edge directly to the coarser mesh.
         for a, b, tag in zip(vertices, vertices[1:] + vertices[:1], tags):
@@ -149,6 +228,8 @@ def geometry_script(project):
     ]
     if wrapped:
         controls.extend(constraints)
+        if circle_sizes:
+            controls.append("Mesh.MinimumCirclePoints = 24;")
     else:
         for a, b, (dx, dy) in project.periodic_translations():
             controls.append(f"Periodic Curve {{{face_tags[b]}}} = {{{face_tags[a]}}} Translate {{{dx:.17g}, {dy:.17g}, 0}};")
@@ -241,12 +322,36 @@ def read_msh(path, project):
                                                  for (p, r), (q, s) in zip(*spans)):
             raise ValueError(f"O Gmsh gerou faces não coincidentes no par periódico {a}/{b}.")
     polygons = [part for cell in cells for part in split_cell(tuple(index[p] for p in cell), xy)]
+    if project.periodic_translations():
+        polygons = split_corner_triangles(xy, polygons, destinations, types)
     return xy, polygons, destinations, types
+
+
+def split_corner_triangles(xy, polygons, boundary, types):
+    """Give corner prisms two internal neighbours without moving patch edges."""
+    result = []
+    for cell in polygons:
+        if len(cell) == 3:
+            sides = tuple(zip(cell, cell[1:]+cell[:1]))
+            walls = sum(types.get(boundary.get((min(a,b),max(a,b)))) in ("wall","slip") for a,b in sides)
+            if walls == 2:
+                center = len(xy)
+                xy.append(tuple(sum(coords)/3 for coords in zip(*(xy[i] for i in cell))))
+                result.extend((a,b,center) for a,b in sides)
+                continue
+        result.append(cell)
+    return result
 
 
 def generate_gmsh(project, case, output, header, emit, cancel, executable=None):
     emit(f"Gerando malha Gmsh · {GMSH_ALGORITHMS[project.mesh.gmsh_algorithm][0]}\n")
-    results = run_gmsh(geometry_script(project), 2, case, emit, cancel, executable)
+    if project.mesh.gmsh_size > min(project.geometry.length, project.geometry.height):
+        emit("Aviso: o tamanho geral em metros supera a menor dimensão do domínio. Confira as unidades na aba Malha.\n")
+    script = geometry_script(project)
+    if "Mesh.MinimumCirclePoints" in script:
+        emit("Contorno periódico 2D com arcos de círculo e controle local de curvatura.\n")
+    results = run_gmsh(script, 2, case, emit, cancel, executable)
+    emit("Convertendo a malha 2D para o OpenFOAM…\n")
     write_planar(project, output, header, *read_msh(results, project))
 
 
@@ -271,13 +376,27 @@ def run_gmsh(script, dimension, case, emit, cancel, executable=None):
 
 def execute_gmsh(command, case, results, emit, cancel):
     logfile = case / "gmsh.log"
-    with logfile.open("w", encoding="utf-8") as log:
+    with logfile.open("wb") as log, logfile.open("rb") as reader:
+        pending = b""
+
+        def forward(final=False):
+            nonlocal pending
+            pending += reader.read()
+            if final:
+                chunk, pending = pending, b""
+            else:
+                end = pending.rfind(b"\n") + 1
+                chunk, pending = pending[:end], pending[end:]
+            if chunk:
+                emit(chunk.decode("utf-8", errors="replace").replace("\r\n", "\n"))
+
         with subprocess.Popen(command, cwd=case, stdout=log, stderr=subprocess.STDOUT,
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as process:
             while process.poll() is None:
+                forward()
                 if cancel.wait(.1):
                     process.kill()
                     raise Cancelled("Geração Gmsh cancelada.")
-    emit(logfile.read_text(encoding="utf-8", errors="replace"))
+            forward(final=True)
     if process.returncode or not results.is_file():
         raise RuntimeError(f"O Gmsh não gerou a malha. Consulte {logfile}.")

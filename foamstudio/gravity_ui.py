@@ -1,10 +1,10 @@
 """Case gravity controls shared by CFD and CFD–DEM."""
 
-import tkinter as tk
-from tkinter import ttk
+from .frontend import widgets as tk
+from .frontend import ttk
 
 from .project import Gravity
-from .ui_sections import ScrollForm
+from .frontend import ScrollForm
 
 
 AXES = ("-X", "+X", "-Y", "+Y", "-Z", "+Z")

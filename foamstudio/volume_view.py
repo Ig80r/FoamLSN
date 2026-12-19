@@ -5,7 +5,7 @@ import math
 from .stream_periodic import advance
 from .result_style import Style, arrows, legend
 import time
-import tkinter as tk
+from .frontend import LIGHT_CANVAS, widgets as tk
 from array import array
 from collections import defaultdict, OrderedDict
 from dataclasses import dataclass
@@ -445,7 +445,7 @@ class VolumeView(tk.Canvas):
         self._last_frame=time.perf_counter()
         self.delete("all")
         self.labels = None
-        bg, fg = ("#151B1A", "#DCE5DD") if self.dark else ("#F5F5EF", "#293B30")
+        bg, fg = ("#151B1A", "#DCE5DD") if self.dark else (LIGHT_CANVAS, "#293B30")
         style = self.style_options
         bg, fg, _ = style.theme(bg, fg, "")
         self.configure(background=bg)

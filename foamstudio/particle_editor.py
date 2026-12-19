@@ -1,17 +1,17 @@
 """Physics workspace for previewing and moving DEM insertion sources."""
 
 import math
-import tkinter as tk
+from .frontend import widgets as tk
 from dataclasses import replace
 from itertools import product
-from tkinter import messagebox, ttk
+from .frontend import messagebox, ttk
 
 from .loading import read_data
 from .particle_insertion import insertion_plan
 from .project import DemSettings
 from .viewport import Viewport
 from .volume_view import VolumeMesh, draw_particle
-from .ui_sections import ScrollForm
+from .frontend import ScrollForm
 
 
 PATTERNS = {"mesh": "Malha / posições importadas", "line": "Linha", "cloud": "Nuvem"}
@@ -35,8 +35,14 @@ class InsertionView(Viewport):
         self.hits = []
         if not self.project_point:
             return
-        for a, b in self.edges:
-            self.create_line(*self.project_point(a), *self.project_point(b), fill="#6c958a")
+        if self.edges and getattr(self, "_active_gpu", None):
+            if not self._cached_world:
+                self.world_paths[("#6c958a", 1)] = self.edges
+        elif self.edges and self.project.geometry.planar and hasattr(self, "create_planar_edges"):
+            self.create_planar_edges(self.edges, self.planar_origin, self.projection[0], "#6c958a")
+        else:
+            for a, b in self.edges:
+                self.create_line(*self.project_point(a), *self.project_point(b), fill="#6c958a")
         radius = max(4., self.editor.diameter / 2 * self.projection[0])
         for index, (_, point, _) in enumerate(self.events):
             x, y = self.project_point(point)
@@ -67,6 +73,7 @@ class InsertionView(Viewport):
         self.tag_raise("hud")
 
     def _start(self, event):
+        self.focus_set()
         self._remember(event)
         hit = min(self.hits, key=lambda p: math.hypot(event.x-p[0], event.y-p[1]), default=None)
         if hit and math.hypot(event.x-hit[0], event.y-hit[1]) <= 14 and not self.editor.studio.worker:
@@ -84,7 +91,15 @@ class InsertionView(Viewport):
             if abs(determinant) < 1e-8:
                 self.editor.status.set("Escolha uma vista em que o plano de arraste fique visível.")
                 return
-            self.particle_drag = (event.x, event.y, axes, a, b, determinant, hit[2], self.editor.snapshot())
+            if not self.events:
+                super()._begin(event)
+                return
+            try:
+                snapshot = self.editor.snapshot()
+            except ValueError as error:
+                self.editor.status.set(str(error))
+                return
+            self.particle_drag = (event.x, event.y, axes, a, b, determinant, hit[2], snapshot)
         else:
             super()._begin(event)
 
@@ -375,9 +390,15 @@ class ParticleEditor(ttk.Frame):
                         zs = [self.mesh.points[i][2] for i in face]
                         if max(zs)-min(zs) <= max(1e-12, (self.high[2]-self.low[2])*1e-8):
                             continue
+                        # Front and back project to the same edge in XY.
+                        points = tuple(dict.fromkeys(self.mesh.points[i][:2] for i in face))
+                        if len(points)==2:
+                            edges.add(tuple(sorted((x,y,self.low[2]) for x,y in points)))
+                            continue
                     for a, b in zip(face, face[1:]+face[:1]):
                         edges.add(tuple(sorted((self.mesh.points[a], self.mesh.points[b]))))
         self.view.edges = tuple(edges)
+        self.view._world_layers_key = None
         self.updating = False
         self.preview()
 

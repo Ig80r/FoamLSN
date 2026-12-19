@@ -1,5 +1,6 @@
 """Run explicitly selected Python geometry and particle scripts in a separate process."""
 
+import codecs
 import runpy
 import subprocess
 import sys
@@ -77,22 +78,28 @@ def run_project_script(script, project, emit, cancel, *, workspace, mode="geomet
         package_root = Path(__file__).resolve().parents[1]
         bootstrap = ("import sys; sys.path.insert(0, sys.argv.pop(1)); "
                      "from foamstudio.geometry_script import _main; _main(*sys.argv[1:])")
-        command = [sys.executable, "-X", "utf8", "-c", bootstrap, str(package_root),
+        command = [sys.executable, "-u", "-X", "utf8", "-c", bootstrap, str(package_root),
                    str(script.resolve()), str(source), str(result)]
         if mode != "geometry":
             command.append(mode)
         logfile = scratch / "python.log"
-        with logfile.open("wb") as log:
+        with logfile.open("wb") as log, logfile.open("rb") as reader:
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+
+            def forward(final=False):
+                text = decoder.decode(reader.read(), final=final)
+                if text:
+                    emit(text)
+
             with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                                   cwd=package_root,
                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as process:
                 while process.poll() is None:
+                    forward()
                     if cancel.wait(.1):
                         process.kill()
                         raise Cancelled("Script cancelado.")
-        output = logfile.read_text(encoding="utf-8", errors="replace")
-        if output:
-            emit(output + "\n")
+            forward(final=True)
         if process.returncode or not result.is_file():
             raise RuntimeError("O script Python falhou. Consulte o console.")
         return Project.load(result)

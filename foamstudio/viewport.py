@@ -2,7 +2,7 @@
 
 import math
 import time
-import tkinter as tk
+from .frontend import LIGHT_CANVAS, widgets as tk, WidgetError
 from dataclasses import replace
 from functools import lru_cache
 from itertools import pairwise
@@ -177,7 +177,7 @@ class Viewport(tk.Canvas):
                 if job is not None:
                     try:
                         root.after_cancel(job)
-                    except tk.TclError:
+                    except WidgetError:
                         pass
                     setattr(self, name, None)
 
@@ -409,7 +409,7 @@ class Viewport(tk.Canvas):
         if self.render_job is not None:
             try:
                 self._root().after_cancel(self.render_job)
-            except tk.TclError:
+            except WidgetError:
                 pass
             self.render_job = None
         if not self.winfo_ismapped():
@@ -418,7 +418,7 @@ class Viewport(tk.Canvas):
         if self.zoom_job is not None:
             try:
                 self._root().after_cancel(self.zoom_job)
-            except tk.TclError:
+            except WidgetError:
                 pass
             self.zoom_job = None
         self.pan_pending = False
@@ -427,7 +427,7 @@ class Viewport(tk.Canvas):
         self._active_gpu = None
         background, border, grid, foreground = (
             ("#151B1A", "#82BD91", "#33463c", "#DCE5DD") if self.dark else
-            ("#F5F5EF", "#3D8050", "#bfd2c1", "#293B30")
+            (LIGHT_CANVAS, "#3D8050", "#bfd2c1", "#293B30")
         )
         self.configure(background=background)
         self.delete("all")

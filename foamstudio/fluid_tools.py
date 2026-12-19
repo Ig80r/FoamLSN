@@ -1,8 +1,8 @@
 """Dialogs for materials and mesh sizing in the desktop editor."""
 
 import math
-import tkinter as tk
-from tkinter import messagebox, ttk
+from .frontend import widgets as tk
+from .frontend import messagebox, ttk
 
 from .fluids import FLUIDS, RHEOLOGY, mesh_estimate, validate_rheology
 

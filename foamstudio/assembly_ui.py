@@ -1,8 +1,8 @@
 """Shape-first assembly editor for planar projects."""
 
-import tkinter as tk
+from .frontend import widgets as tk
 from dataclasses import replace
-from tkinter import ttk
+from .frontend import ttk
 
 from .cad3d import build_volumes
 from .domain_edit import build_assembly, domain_profile
@@ -33,7 +33,7 @@ class AssemblyEditor(GeometryUndo):
         frame.pack(fill="both", expand=True)
         sidebar = ttk.Frame(frame, padding=(0, 0, 14, 0))
         sidebar.pack(side="left", fill="y")
-        from .ui_sections import SectionTabs
+        from .frontend import SectionTabs
         self.groups = SectionTabs(sidebar)
         self.groups.pack(fill="x")
         self.trees = {}

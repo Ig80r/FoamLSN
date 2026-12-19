@@ -29,6 +29,23 @@ def periodic(shape=None,*,axes=(0,),method='gmsh'):
 
 
 class PeriodicObstacleTests(unittest.TestCase):
+    def test_periodic_circles_do_not_explode_into_short_chords(self):
+        project = periodic()
+        project = replace(project, solids=(*project.solids, Solid("circle","Interior",.45,.5,.025,.08)))
+        script = geometry_script(project)
+        self.assertIn('Physical Curve("solid_2")', script)
+        self.assertIn('Periodic Curve',script)
+        self.assertGreaterEqual(script.count("Circle("), 8)
+        self.assertLess(script.count("Line("), 12)
+
+    def test_corner_split_preserves_boundary_and_area(self):
+        from foamstudio.gmsh_mesh import split_corner_triangles
+        xy = [(0,0),(1,0),(0,1)]
+        parts = split_corner_triangles(xy,[(0,1,2)],{(0,1):"a",(1,2):"b"},{"a":"wall","b":"slip"})
+        self.assertEqual(len(parts),3)
+        self.assertEqual([part[:2] for part in parts],[(0,1),(1,2),(2,0)])
+        self.assertEqual(xy[-1],(1/3,1/3))
+
     def test_two_parts_preserve_area_and_single_saved_obstacle(self):
         project=periodic()
         rows=image_rows(project)

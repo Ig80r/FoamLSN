@@ -3,7 +3,7 @@ import ctypes as ct
 from ctypes import wintypes as wt
 import math
 import os
-import tkinter as tk
+from .frontend import widgets as tk, QT, WidgetError
 from array import array
 from dataclasses import dataclass
 
@@ -41,7 +41,7 @@ def try_gpu(canvas):
         canvas.gpu=None
         try:
             canvas.gpu=OpenGLView(canvas)
-        except (OSError,AttributeError,GPUUnavailable,tk.TclError) as error:
+        except (OSError,AttributeError,GPUUnavailable,WidgetError) as error:
             canvas.gpu_error=str(error)
     return getattr(canvas,"gpu",None)
 
@@ -50,7 +50,7 @@ class OpenGLView:
     """Retained geometry in OpenGL display lists; only the camera changes on drag."""
     def __init__(self,owner):
         self.owner=owner
-        self.frame=tk.Frame(owner,bd=0,highlightthickness=0,background="#151b1a")
+        self.frame=tk.RenderTarget(owner) if QT else tk.Frame(owner,bd=0,highlightthickness=0,background="#151b1a")
         self.dc=self.context=None
         self._closing=False
         self.visible=True
@@ -64,7 +64,8 @@ class OpenGLView:
         for sequence in ("<Map>", "<Expose>", "<Configure>"):
             self.frame.bind(sequence, self._surface_changed)
         self.frame.place(x=0,y=0,relwidth=1,relheight=1)
-        self.frame.update_idletasks()
+        if not QT:
+            self.frame.update_idletasks()
         try:
             self._initialize()
         except Exception:
@@ -501,13 +502,18 @@ class OpenGLView:
                     self._color(outline);self.glBegin(0x0002)
                     for x,y in points:self.glVertex2f(x,height-y)
                     self.glEnd()
-        if getattr(self.owner, "exporting", False):
+        if QT or getattr(self.owner, "exporting", False):
             pixels = ct.create_string_buffer(width*height*3)
             self.glReadBuffer(0x0405)
             self.glPixelStorei(0x0d05, 1)
             self.glReadPixels(0, 0, width, height, 0x1907, 0x1401, pixels)
             stride = width*3
-            self.owner.export_rgb = b"".join(pixels[i:i+stride] for i in range(len(pixels)-stride,-1,-stride))
+            rgb = b"".join(pixels[i:i+stride] for i in range(len(pixels)-stride,-1,-stride))
+            if QT:
+                self.owner.frame_rgb = (width, height, rgb)
+                self.owner.revision += 1
+            if getattr(self.owner, "exporting", False):
+                self.owner.export_rgb = rgb
         self.swap(self.dc)
 
     def _rgb(self,value):

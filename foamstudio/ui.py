@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import sys
 import threading
-import tkinter as tk
+from .frontend import widgets as tk, QT
 from .loading import read_data, Loading
 from .flow_models import FLOW_CATALOG, availability
 from .flow_model_ui import FlowModelPicker,show_model_help
@@ -18,7 +18,7 @@ from copy import copy, deepcopy
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from tkinter import filedialog, messagebox, simpledialog, ttk
+from .frontend import filedialog, messagebox, simpledialog, ttk
 
 from . import __version__
 from .analysis_views import FieldViewer, ResidualPlot, SOLVER_GRAPHS
@@ -30,7 +30,7 @@ from .cfdem_project import latest_coupled_result, run_coupled_project, validate_
 from .cfdem_sizing import COUPLING_LABELS, coupling_regime, dem_sizing
 from .cfdem_ui import CfdemPanel
 from .particle_editor import ParticleEditor
-from .ui_sections import ScrollForm, SectionTabs
+from .frontend import ScrollForm, SectionTabs
 from .gravity_ui import GravityPanel
 from .domain_edit import apply_profile, combine_domain, domain_profile, with_boundaries
 from .exchange import export_geometry, export_mesh_stl
@@ -172,8 +172,9 @@ class Studio(GeometryUndo):
         self.root.title(f"FoamLSN {__version__}")
         assets = Path(__file__).with_name("assets")
         self.brand_icon = tk.PhotoImage(master=root, file=assets / "mark.png")
-        self.root.iconphoto(True, self.brand_icon)
-        if sys.platform == "win32":
+        if not QT:
+            self.root.iconphoto(True, self.brand_icon)
+        if sys.platform == "win32" and not QT:
             set_windows_window_icon(self.root, assets / "icon.ico")
         self.root.geometry("1320x860")
         self.root.minsize(1000, 735)
@@ -405,7 +406,8 @@ class Studio(GeometryUndo):
     def show_console(self):
         if str(self.console_panel) not in self.work_area.panes():
             self.work_area.add(self.console_panel, weight=0)
-            self.work_area.update_idletasks()
+            if not QT:
+                self.work_area.update_idletasks()
             self._place_console(self.work_area.winfo_height() - self.console_height)
 
     def toggle_console(self):
@@ -436,9 +438,40 @@ class Studio(GeometryUndo):
         if height >= 275 and len(self.work_area.panes()) == 2:
             self.work_area.sashpos(0, max(190, min(height - 85, position)))
 
+    def _size_geometry_panel(self, width):
+        # Keep space for the drawing and its toolbar on smaller windows.
+        limit = max(280, self.geometry.winfo_width() - 470)
+        width = max(280, min(width, limit))
+        canvas = self.geometry_form.canvas
+        if int(canvas["width"]) != width:
+            canvas.configure(width=width)
+        return width
+
+    def _drag_geometry_panel(self, event):
+        width = event.x_root - self._geometry_drag_offset
+        self._geometry_width = self._size_geometry_panel(width)
+
+    def _save_geometry_width(self, _event):
+        if self.settings.get("geometry_panel_width") != self._geometry_width:
+            self.settings["geometry_panel_width"] = self._geometry_width
+            self._persist_settings()
+
+    def _begin_geometry_resize(self, event):
+        self._geometry_drag_offset = event.x_root - self.geometry_form.canvas.winfo_width()
+
     def _build_geometry(self):
-        host=self._settings(self.geometry)
-        self.geometry_form=ScrollForm(host,width=300)
+        host = ttk.Frame(self.geometry)
+        host.pack(side="left", fill="y")
+        saved = self.settings.get("geometry_panel_width")
+        self._geometry_width = saved if isinstance(saved, int) and saved >= 280 else 300
+        self.geometry_form = ScrollForm(host, width=300)
+        self.geometry.bind("<Configure>", lambda _: self._size_geometry_panel(self._geometry_width), add="+")
+        handle = self.geometry_handle = ttk.Label(self.geometry, text="↔", anchor="center",
+                                                 width=2, cursor="sb_h_double_arrow", style="Muted.TLabel")
+        handle.pack(side="left", fill="y", padx=3)
+        handle.bind("<ButtonPress-1>", self._begin_geometry_resize)
+        handle.bind("<B1-Motion>", self._drag_geometry_panel)
+        handle.bind("<ButtonRelease-1>", self._save_geometry_width)
         self.geometry_form.pack(fill='both',expand=True)
         side=self.geometry_form.body
         ttk.Label(side, text="PROJETO", style="Section.TLabel").pack(anchor="w", pady=(0, 9))
@@ -1120,6 +1153,12 @@ class Studio(GeometryUndo):
                 continue
             caption = "Parede (no-slip)" if role == "wall" else "Deslizamento (slip)" if role == "slip" else label
             menu.add_command(label=caption, command=lambda r=role: self._apply_boundary(key, r))
+        if QT:
+            try:
+                menu.popup()
+            finally:
+                menu.destroy()
+            return
         try:
             menu.tk_popup(event.x_root, event.y_root)
         finally:
@@ -1350,7 +1389,7 @@ class Studio(GeometryUndo):
             self._apply_project_form(result)
             self.status.set("Geometria construída · confira as condições de contorno antes de simular")
 
-        return AssemblyEditor(self.root, project, self.dark, apply, keep)
+        return AssemblyEditor(self.root, project, self.view_dark, apply, keep)
 
     def _selected_solid(self):
         selection = self.solid_list.curselection()
@@ -2764,19 +2803,27 @@ class Studio(GeometryUndo):
         self.root.option_add("*TCombobox*Listbox.foreground", text)
         self.root.option_add("*TCombobox*Listbox.selectBackground", active)
         self.root.option_add("*TCombobox*Listbox.selectForeground", text)
-        for view in (self.viewport, self.mesh_viewport, self.boundary_view, self.residual_plot, self.field_viewer,
-                     self.cfdem_panel.field_viewer):
-            view.dark = self.dark
-            view.redraw()
-        for view in (self.mesh_volume, self.cad_boundary_view, self.import_geometry_view):
-            view.dark = self.dark
-            view.schedule()
+        self.apply_view_theme()
         self.fluid_form.canvas.configure(background=background)
         self.geometry_form.canvas.configure(background=background)
         self.mesh_form.canvas.configure(background=background)
         self.region_list.configure(background=panel,foreground='#f26b73',selectbackground=active,selectforeground='#ff9ba1')
-        self.insertion_panel.set_theme(self.dark)
         self.gravity_panel.set_theme(self.dark)
+
+    @property
+    def view_dark(self):
+        return self.dark
+
+    def apply_view_theme(self):
+        dark = self.view_dark
+        for view in (self.viewport, self.mesh_viewport, self.boundary_view, self.residual_plot, self.field_viewer,
+                     self.cfdem_panel.field_viewer):
+            view.dark = dark
+            view.redraw()
+        for view in (self.mesh_volume, self.cad_boundary_view, self.import_geometry_view):
+            view.dark = dark
+            view.schedule()
+        self.insertion_panel.set_theme(dark)
 
     def toggle_theme(self):
         self.dark = not self.dark
@@ -3242,6 +3289,9 @@ class Studio(GeometryUndo):
             self.status.set("Parando: aguardando gravar o passo atual e preparar os resultados…")
             self.solver_state.set("Parada solicitada · gravando resultados…")
 
+    def _make_worker(self, execute):
+        return threading.Thread(target=execute, daemon=True)
+
     def _start(self, operation, function):
         self.operation = operation
         self.cancel.clear()
@@ -3279,7 +3329,7 @@ class Studio(GeometryUndo):
             finally:
                 self.events.put(("done", result))
 
-        self.worker = threading.Thread(target=execute, daemon=True)
+        self.worker = self._make_worker(execute)
         self._set_project_controls()
         self.worker.start()
 

@@ -3,8 +3,8 @@
 from concurrent.futures import ThreadPoolExecutor, wait
 import gc
 from time import monotonic
-import tkinter as tk
-from tkinter import ttk
+from .frontend import widgets as tk, QT
+from .frontend import ttk
 
 
 # Reads are sequential. Reuse the thread during playback and repeated previews.
@@ -45,7 +45,8 @@ class Loading:
         # Timer events cannot run inside a synchronous load. Repaint without
         # dispatching input, solver callbacks or another project open.
         self.bar.step(3)
-        self.root.update_idletasks()
+        if not QT:
+            self.root.update_idletasks()
 
     def hide(self):
         self.hide_timer = None

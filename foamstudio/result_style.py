@@ -3,8 +3,8 @@
 from dataclasses import dataclass, replace
 import math
 from array import array
-import tkinter as tk
-from tkinter import ttk, colorchooser, messagebox
+from .frontend import widgets as tk
+from .frontend import ttk, colorchooser, messagebox
 from .glyph_sampling import ALL, NTH, BOUNDS, AREA, VOLUME, MODES
 
 
